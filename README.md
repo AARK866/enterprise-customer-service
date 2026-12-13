@@ -1,0 +1,93 @@
+# Enterprise Customer Service & Ticket Agent
+
+企业智能客服与工单 Agent。当前按 30 天迭代方式开发，每天完成一个可运行、可测试的小目标，并独立提交 Git。
+
+## 技术栈
+
+- Backend：Python 3.11+、FastAPI、Pydantic、SQLite
+- Agent：LangGraph（后续工作流阶段使用）
+- LLM：DeepSeek（可选；`MOCK_MODE=true` 时不需要 API Key）
+- Frontend：React、TypeScript、Vite、Ant Design
+
+## Windows 本地启动
+
+### 1. 启动后端
+
+在项目根目录打开 PowerShell：
+
+```powershell
+Copy-Item .env.example .env
+Set-Location .\backend
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install -r requirements.txt
+python -m app.scripts_seed
+python -m uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
+```
+
+后端地址：`http://127.0.0.1:8000`
+
+Swagger：`http://127.0.0.1:8000/docs`
+
+### 2. 启动前端
+
+另开一个 PowerShell 窗口，在项目根目录执行：
+
+```powershell
+Set-Location .\frontend
+npm install
+npm run dev
+```
+
+前端地址：`http://localhost:5173`
+
+### 3. 运行测试
+
+在项目根目录执行：
+
+```powershell
+Set-Location .\backend
+python -m pytest -q
+```
+
+## Day 01：订单查询最小闭环
+
+已实现：
+
+- 自然语言订单查询：`POST /api/v1/chat`
+- RESTful 订单查询：`GET /api/v1/orders/{order_id}`
+- 订单号提取兼容“订单 O10001”和“订单O10001”两种写法
+- 租户隔离与订单所有权校验
+- 请求参数非空、长度校验
+- 对应 API 集成测试
+
+示例请求：
+
+```powershell
+Invoke-RestMethod -Method Post `
+  -Uri "http://127.0.0.1:8000/api/v1/chat" `
+  -Headers @{
+    "x-user-id" = "U1001"
+    "x-tenant-id" = "TENANT-DEMO"
+    "x-user-role" = "customer"
+  } `
+  -ContentType "application/json" `
+  -Body '{"message":"帮我查询订单O10001的状态和金额"}'
+```
+
+## 演示身份说明
+
+当前 `x-user-id`、`x-tenant-id`、`x-user-role` 请求头仅用于本地演示和开发测试，不构成生产级身份认证。生产部署前必须接入可信认证系统，并从服务端认证上下文中确定用户、租户和角色，不能信任客户端自行声明的角色。
+
+## Git 每日提交建议
+
+每天完成代码和测试后，先检查变更，再提交并推送：
+
+```powershell
+git status
+git add .
+git commit -m "day01: implement order query MVP"
+git push origin main
+```
+
+如果当前不是 `main` 分支，请先确认远端分支策略，不要直接把未验证的代码推送到团队主分支。
