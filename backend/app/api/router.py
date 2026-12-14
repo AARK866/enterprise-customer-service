@@ -1,7 +1,7 @@
 import asyncio,json
-from fastapi import APIRouter,Depends,HTTPException,Path
+from fastapi import APIRouter,Depends,HTTPException,Path,Response
 from fastapi.responses import StreamingResponse
-from app.api.schemas import ChatRequest,OrderQueryResponse,MockCaseRequest,ApprovalDecision,BadCaseCreate
+from app.api.schemas import ChatRequest,OrderQueryResponse,MockCaseRequest,ApprovalDecision,BadCaseCreate,TicketCreateRequest,TicketCreateResponse
 from app.core.config import settings
 from app.core.security import SecurityContext,get_security_context
 from app.db.database import fetch_all,fetch_one,execute,loads,dumps
@@ -10,6 +10,7 @@ from app.rag.hybrid import retrieve
 from app.services.router import route_intent
 from app.services.tools import get_logistics,create_ticket,get_customer
 from app.services.order_query import query_order
+from app.services.ticket_service import create_customer_ticket
 from app.services.tasking import create_task,get_task,list_events
 router=APIRouter(prefix='/api/v1')
 
@@ -82,6 +83,26 @@ async def events(task_id):
     return StreamingResponse(stream(),media_type='text/event-stream')
 @router.get('/tickets')
 def tickets(): return fetch_all('SELECT * FROM tickets ORDER BY created_at DESC')
+
+
+@router.post('/tickets', response_model=TicketCreateResponse)
+def create_ticket_endpoint(
+    body: TicketCreateRequest,
+    response: Response,
+    ctx: SecurityContext = Depends(get_security_context),
+):
+    """Create a customer ticket after checking customer and order ownership."""
+    try:
+        ticket, created = create_customer_ticket(
+            ctx, body.order_id, body.category, body.description
+        )
+    except PermissionError as e:
+        raise HTTPException(403, str(e))
+    except ValueError as e:
+        raise HTTPException(404, str(e))
+
+    response.status_code = 201 if created else 200
+    return {"created": created, "ticket": ticket}
 @router.get('/refunds')
 def refunds(): return fetch_all('SELECT * FROM refund_requests ORDER BY created_at DESC')
 @router.get('/approvals')

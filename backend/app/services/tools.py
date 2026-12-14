@@ -32,12 +32,31 @@ def sla_due(p):
 def assigned_group(category):
     return {'logistics_abnormal':'logistics_support','refund_review':'after_sales','complaint':'complaint_specialist','refund_duplicate':'after_sales'}.get(category,'customer_service')
 
-def create_ticket(ctx, order_id, category, description, complaint=False, stale_hours=0):
-    existing=fetch_one("SELECT * FROM tickets WHERE tenant_id=? AND user_id=? AND order_id IS ? AND category=? AND status='open' ORDER BY created_at DESC LIMIT 1",(ctx.tenant_id,ctx.user_id,order_id,category))
-    if existing: return existing
-    customer=get_customer(ctx); p=priority(category,customer['vip_level'],complaint,stale_hours); tid=new_id('ticket')
-    execute('''INSERT INTO tickets(id,tenant_id,user_id,order_id,category,priority,status,description,assigned_group,sla_due_at,source) VALUES(?,?,?,?,?,?,?,?,?,?,?)''',(tid,ctx.tenant_id,ctx.user_id,order_id,category,p,'open',description,assigned_group(category),sla_due(p),'agent'))
-    return fetch_one('SELECT * FROM tickets WHERE id=?',(tid,))
+def create_ticket(ctx, order_id, category, description, complaint=False, stale_hours=0, source='agent'):
+    """Create or reuse an open ticket; keep the original dict return contract."""
+    ticket, _ = create_ticket_with_result(
+        ctx, order_id, category, description, complaint, stale_hours, source
+    )
+    return ticket
+
+
+def create_ticket_with_result(ctx, order_id, category, description, complaint=False, stale_hours=0, source='agent'):
+    """Return (ticket, created) so API callers can distinguish deduplication."""
+    existing = fetch_one(
+        "SELECT * FROM tickets WHERE tenant_id=? AND user_id=? AND order_id IS ? AND category=? AND status='open' ORDER BY created_at DESC LIMIT 1",
+        (ctx.tenant_id, ctx.user_id, order_id, category),
+    )
+    if existing:
+        return existing, False
+
+    customer = get_customer(ctx)
+    ticket_priority = priority(category, customer['vip_level'], complaint, stale_hours)
+    ticket_id = new_id('ticket')
+    execute(
+        "INSERT INTO tickets(id,tenant_id,user_id,order_id,category,priority,status,description,assigned_group,sla_due_at,source) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+        (ticket_id, ctx.tenant_id, ctx.user_id, order_id, category, ticket_priority, 'open', description, assigned_group(category), sla_due(ticket_priority), source),
+    )
+    return fetch_one('SELECT * FROM tickets WHERE id=?', (ticket_id,)), True
 
 def submit_refund(ctx,order,reason):
     key=f"refund:{ctx.tenant_id}:{order['id']}"; old=fetch_one('SELECT * FROM refund_requests WHERE idempotency_key=?',(key,))

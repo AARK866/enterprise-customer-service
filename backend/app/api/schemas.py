@@ -1,3 +1,5 @@
+from typing import Literal
+
 from pydantic import BaseModel, Field, field_validator
 
 
@@ -42,3 +44,51 @@ class BadCaseCreate(BaseModel):
     error_type: str
     root_cause: str = ""
     expected_result: dict = Field(default_factory=dict)
+
+
+class TicketCreateRequest(BaseModel):
+    """Customer self-service ticket creation payload."""
+
+    order_id: str | None = Field(
+        default=None,
+        pattern=r"^O\d{5}$",
+        description="可选订单编号，例如 O10001；不关联订单时可不填写",
+    )
+    category: Literal[
+        "logistics_abnormal",
+        "refund_review",
+        "complaint",
+        "refund_duplicate",
+        "after_sales",
+        "payment_issue",
+        "other",
+    ] = Field(description="工单分类")
+    description: str = Field(min_length=5, max_length=1000, description="问题描述")
+
+    @field_validator("description")
+    @classmethod
+    def description_must_not_be_blank(cls, value: str) -> str:
+        value = value.strip()
+        if len(value) < 5:
+            raise ValueError("问题描述至少需要 5 个字符")
+        return value
+
+
+class TicketItem(BaseModel):
+    id: str
+    tenant_id: str
+    user_id: str
+    order_id: str | None = None
+    category: str
+    priority: str
+    status: str
+    description: str
+    assigned_group: str
+    sla_due_at: str
+    source: str
+    created_at: str
+
+
+class TicketCreateResponse(BaseModel):
+    created: bool
+    ticket: TicketItem
