@@ -1,7 +1,7 @@
 import asyncio,json
-from fastapi import APIRouter,Depends,HTTPException,Path,Response
+from fastapi import APIRouter,Depends,HTTPException,Path,Query,Response
 from fastapi.responses import StreamingResponse
-from app.api.schemas import ChatRequest,OrderQueryResponse,MockCaseRequest,ApprovalDecision,BadCaseCreate,TicketCreateRequest,TicketCreateResponse
+from app.api.schemas import ChatRequest,OrderQueryResponse,MockCaseRequest,ApprovalDecision,BadCaseCreate,TicketCreateRequest,TicketCreateResponse,TicketItem
 from app.core.config import settings
 from app.core.security import SecurityContext,get_security_context
 from app.db.database import fetch_all,fetch_one,execute,loads,dumps
@@ -11,6 +11,7 @@ from app.services.router import route_intent
 from app.services.tools import get_logistics,create_ticket,get_customer
 from app.services.order_query import query_order
 from app.services.ticket_service import create_customer_ticket
+from app.services.ticket_query import get_ticket, list_tickets
 from app.services.tasking import create_task,get_task,list_events
 router=APIRouter(prefix='/api/v1')
 
@@ -81,8 +82,36 @@ async def events(task_id):
             if idle>240: break
             await asyncio.sleep(.5)
     return StreamingResponse(stream(),media_type='text/event-stream')
-@router.get('/tickets')
-def tickets(): return fetch_all('SELECT * FROM tickets ORDER BY created_at DESC')
+@router.get('/tickets', response_model=list[TicketItem])
+def tickets(
+    status: str | None = Query(default=None, min_length=1, max_length=30),
+    priority: str | None = Query(default=None, pattern=r"^P[0-3]$"),
+    limit: int = Query(default=50, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+    ctx: SecurityContext = Depends(get_security_context),
+):
+    """List tickets visible to the current customer or support agent."""
+    try:
+        return list_tickets(
+            ctx, status=status, priority=priority, limit=limit, offset=offset
+        )
+    except PermissionError as e:
+        raise HTTPException(403, str(e))
+
+
+@router.get('/tickets/{ticket_id}', response_model=TicketItem)
+def ticket_detail(
+    ticket_id: str,
+    ctx: SecurityContext = Depends(get_security_context),
+):
+    """Return a ticket detail after tenant and ownership checks."""
+    try:
+        ticket = get_ticket(ctx, ticket_id)
+    except PermissionError as e:
+        raise HTTPException(403, str(e))
+    if ticket is None:
+        raise HTTPException(404, "TICKET_NOT_FOUND")
+    return ticket
 
 
 @router.post('/tickets', response_model=TicketCreateResponse)

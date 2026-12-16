@@ -103,3 +103,14 @@ git push origin main
 - 对同一客户、订单和分类的未完成工单进行去重。
 - Ticket Center 增加创建工单弹窗。
 - 详见 `docs/day02.md`。
+
+## Day 03：工单列表与详情查询
+
+已实现：
+
+- `GET /api/v1/tickets`：按当前身份权限查询工单列表。
+- `GET /api/v1/tickets/{ticket_id}`：查询工单详情。
+- 客户仅能查看自己的工单；客服和管理员只能查看本租户工单。
+- 支持状态、优先级筛选，以及 `limit` / `offset` 分页。
+- Ticket Center 增加客户切换、筛选和详情弹窗。
+- 详见 `docs/day03.md`。
