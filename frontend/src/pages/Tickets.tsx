@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   Alert,
   Button,
@@ -42,7 +42,14 @@ const categoryOptions = [
 ];
 const priorityColor: Record<string, string> = { P0: 'red', P1: 'volcano', P2: 'orange', P3: 'blue' };
 const statusLabel: Record<string, string> = {
-  open: '处理中', resolved: '已解决', closed: '已关闭', cancelled: '已取消',
+  open: '待受理', in_progress: '处理中', resolved: '已解决', closed: '已关闭', cancelled: '已取消',
+};
+
+const nextStatus: Record<string, string> = {
+  open: 'in_progress', in_progress: 'resolved', resolved: 'closed',
+};
+const actionLabel: Record<string, string> = {
+  open: '受理工单', in_progress: '标记已解决', resolved: '关闭工单',
 };
 
 export default function Tickets() {
@@ -54,46 +61,73 @@ export default function Tickets() {
   const [detailLoading, setDetailLoading] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [user, setUser] = useState('U1001');
+  const [role, setRole] = useState<'customer' | 'agent'>('customer');
+  const [changing, setChanging] = useState(false);
+  const listRequest = useRef(0);
+  const detailRequest = useRef(0);
+  const requestHeaders = role === 'agent' ? headers('agent-demo', 'agent') : headers(user);
+  const clearDetail = () => {
+    detailRequest.current += 1;
+    setDetailVisible(false);
+    setDetail(null);
+    setDetailLoading(false);
+  };
   const [statusFilter, setStatusFilter] = useState<string | undefined>();
   const [priorityFilter, setPriorityFilter] = useState<string | undefined>();
   const [form] = Form.useForm<TicketFormValues>();
 
   const load = async () => {
+    const request = ++listRequest.current;
     setLoading(true);
     try {
       const result = await api.get('/tickets', {
-        headers: headers(user),
+        headers: requestHeaders,
         params: { status: statusFilter, priority: priorityFilter, limit: 100 },
       });
-      setData(result.data);
+      if (request === listRequest.current) setData(result.data);
     } catch (error: any) {
-      toast.error(error?.response?.data?.detail || '工单列表加载失败');
+      if (request === listRequest.current) {
+        setData([]);
+        toast.error(error?.response?.data?.detail || '工单列表加载失败');
+      }
     } finally {
-      setLoading(false);
+      if (request === listRequest.current) setLoading(false);
     }
   };
 
-  useEffect(() => { void load(); }, [user, statusFilter, priorityFilter]);
+  useEffect(() => {
+    void load();
+    return () => { listRequest.current += 1; };
+  }, [user, role, statusFilter, priorityFilter]);
+
+  const switchIdentity = () => {
+    listRequest.current += 1;
+    setData([]);
+    clearDetail();
+  };
 
   const openDetail = async (ticket: Ticket) => {
+    const request = ++detailRequest.current;
     setDetailVisible(true);
     setDetailLoading(true);
     setDetail(null);
     try {
-      const result = await api.get(`/tickets/${ticket.id}`, { headers: headers(user) });
-      setDetail(result.data);
+      const result = await api.get(`/tickets/${encodeURIComponent(ticket.id)}`, { headers: requestHeaders });
+      if (request === detailRequest.current) setDetail(result.data);
     } catch (error: any) {
-      setDetailVisible(false);
-      toast.error(error?.response?.data?.detail || '工单详情加载失败');
+      if (request === detailRequest.current) {
+        setDetailVisible(false);
+        toast.error(error?.response?.data?.detail || '工单详情加载失败');
+      }
     } finally {
-      setDetailLoading(false);
+      if (request === detailRequest.current) setDetailLoading(false);
     }
   };
 
   const submit = async (values: TicketFormValues) => {
     setSubmitting(true);
     try {
-      const result = await api.post('/tickets', values, { headers: headers(user) });
+      const result = await api.post('/tickets', { ...values, order_id: values.order_id?.trim() || null }, { headers: requestHeaders });
       toast.success(result.data.created ? '工单创建成功' : '已存在相同的未完成工单，已返回原工单');
       setVisible(false);
       form.resetFields();
@@ -105,19 +139,53 @@ export default function Tickets() {
     }
   };
 
+  const advanceStatus = async () => {
+    if (!detail || role !== 'agent' || !nextStatus[detail.status] || changing) return;
+    setChanging(true);
+    try {
+      const result = await api.patch(`/tickets/${encodeURIComponent(detail.id)}/status`, {
+        expected_status: detail.status,
+        status: nextStatus[detail.status],
+      }, { headers: requestHeaders });
+      setDetail(result.data.ticket);
+      toast.success(result.data.changed ? '工单状态已更新' : '工单已处于目标状态');
+      await load();
+    } catch (error: any) {
+      if (error?.response?.status === 409) {
+        toast.warning('工单状态发生冲突，已尝试重新加载，请确认后再操作。');
+        await openDetail(detail);
+        await load();
+      } else {
+        toast.error(error?.response?.data?.detail || '工单状态更新失败');
+      }
+    } finally {
+      setChanging(false);
+    }
+  };
+
   return (
     <>
       <Space style={{ width: '100%', justifyContent: 'space-between', marginBottom: 16 }} wrap>
         <Typography.Title level={3} style={{ margin: 0 }}>Ticket Center / 工单中心</Typography.Title>
         <Space wrap>
-          <Typography.Text>当前演示客户</Typography.Text>
+          <Typography.Text>演示角色</Typography.Text>
+          <Select
+            value={role}
+            onChange={(value: 'customer' | 'agent') => { switchIdentity(); setRole(value); }}
+            disabled={visible || detailVisible || submitting || changing}
+            options={[{ value: 'customer', label: '客户' }, { value: 'agent', label: '客服' }]}
+            style={{ width: 100 }}
+          />
+          {role === 'customer' && <>
           <Select
             value={user}
-            onChange={setUser}
+            onChange={(value) => { switchIdentity(); setUser(value); }}
+            disabled={visible || detailVisible || submitting || changing}
             style={{ width: 120 }}
             options={['U1001', 'U1002', 'U1003', 'U1004', 'U1005'].map((value) => ({ value, label: value }))}
           />
           <Button type="primary" onClick={() => setVisible(true)}>创建售后工单</Button>
+          </>}
         </Space>
       </Space>
 
@@ -125,7 +193,7 @@ export default function Tickets() {
         type="info"
         showIcon
         style={{ marginBottom: 16 }}
-        message="客户只能查看自己的工单。切换演示客户后，列表和详情接口都会重新执行用户及租户权限校验。"
+        message="本地演示：客户仅查看自己的工单，客服可处理本租户工单。身份来自演示请求头，不是生产认证。"
       />
 
       <Space style={{ marginBottom: 16 }} wrap>
@@ -136,7 +204,8 @@ export default function Tickets() {
           value={statusFilter}
           onChange={setStatusFilter}
           options={[
-            { value: 'open', label: '处理中' },
+            { value: 'open', label: '待受理' },
+            { value: 'in_progress', label: '处理中' },
             { value: 'resolved', label: '已解决' },
             { value: 'closed', label: '已关闭' },
             { value: 'cancelled', label: '已取消' },
@@ -161,11 +230,12 @@ export default function Tickets() {
         pagination={{ pageSize: 10, showSizeChanger: true }}
         columns={[
           { title: '工单编号', dataIndex: 'id', width: 190, ellipsis: true },
+          { title: '客户', dataIndex: 'user_id', width: 100 },
           { title: '订单', dataIndex: 'order_id', width: 110, render: (value) => value || '-' },
           { title: '分类', dataIndex: 'category', width: 140 },
           { title: '优先级', dataIndex: 'priority', width: 100, render: (value) => <Tag color={priorityColor[value] || 'default'}>{value}</Tag> },
           { title: '处理组', dataIndex: 'assigned_group', width: 150 },
-          { title: '状态', dataIndex: 'status', width: 110, render: (value) => <Tag color={value === 'open' ? 'processing' : 'success'}>{statusLabel[value] || value}</Tag> },
+          { title: '状态', dataIndex: 'status', width: 110, render: (value) => <Tag color={value === 'open' ? 'warning' : value === 'in_progress' ? 'processing' : value === 'resolved' ? 'success' : 'default'}>{statusLabel[value] || value}</Tag> },
           { title: 'SLA 截止时间', dataIndex: 'sla_due_at', width: 190 },
           { title: '操作', key: 'action', fixed: 'right', width: 100, render: (_, record) => <Button type="link" onClick={() => void openDetail(record)}>查看详情</Button> },
         ]}
@@ -174,7 +244,7 @@ export default function Tickets() {
       <Modal
         title="创建售后工单"
         open={visible}
-        onCancel={() => setVisible(false)}
+        onCancel={() => { if (!submitting) setVisible(false); }}
         onOk={() => form.submit()}
         confirmLoading={submitting}
         destroyOnHidden
@@ -203,8 +273,17 @@ export default function Tickets() {
       <Modal
         title="工单详情"
         open={detailVisible}
-        onCancel={() => setDetailVisible(false)}
-        footer={<Button onClick={() => setDetailVisible(false)}>关闭</Button>}
+        onCancel={() => { if (!changing) clearDetail(); }}
+        footer={
+          <Space>
+            <Button disabled={changing} onClick={clearDetail}>关闭</Button>
+            {role === 'agent' && detail && nextStatus[detail.status] && (
+              <Button type="primary" disabled={detailLoading} loading={changing} onClick={() => void advanceStatus()}>
+                {actionLabel[detail.status]}
+              </Button>
+            )}
+          </Space>
+        }
         width={680}
       >
         {detailLoading ? <Typography.Text>正在加载工单详情...</Typography.Text> : null}

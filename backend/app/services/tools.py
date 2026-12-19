@@ -1,6 +1,6 @@
 from datetime import datetime,timedelta
 from app.core.security import SecurityContext
-from app.db.database import fetch_one,fetch_all,execute,dumps
+from app.db.database import fetch_one,fetch_all,execute,dumps,connect
 from app.services.tasking import new_id
 
 def get_customer(ctx: SecurityContext):
@@ -33,7 +33,7 @@ def assigned_group(category):
     return {'logistics_abnormal':'logistics_support','refund_review':'after_sales','complaint':'complaint_specialist','refund_duplicate':'after_sales'}.get(category,'customer_service')
 
 def create_ticket(ctx, order_id, category, description, complaint=False, stale_hours=0, source='agent'):
-    """Create or reuse an open ticket; keep the original dict return contract."""
+    """Create or reuse an active ticket; keep the original dict return contract."""
     ticket, _ = create_ticket_with_result(
         ctx, order_id, category, description, complaint, stale_hours, source
     )
@@ -42,21 +42,29 @@ def create_ticket(ctx, order_id, category, description, complaint=False, stale_h
 
 def create_ticket_with_result(ctx, order_id, category, description, complaint=False, stale_hours=0, source='agent'):
     """Return (ticket, created) so API callers can distinguish deduplication."""
-    existing = fetch_one(
-        "SELECT * FROM tickets WHERE tenant_id=? AND user_id=? AND order_id IS ? AND category=? AND status='open' ORDER BY created_at DESC LIMIT 1",
-        (ctx.tenant_id, ctx.user_id, order_id, category),
-    )
-    if existing:
-        return existing, False
+    with connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        existing = conn.execute(
+            "SELECT * FROM tickets WHERE tenant_id=? AND user_id=? AND order_id IS ? AND category=? AND status IN ('open','in_progress') ORDER BY created_at DESC, id DESC LIMIT 1",
+            (ctx.tenant_id, ctx.user_id, order_id, category),
+        ).fetchone()
+        if existing:
+            return dict(existing), False
 
-    customer = get_customer(ctx)
-    ticket_priority = priority(category, customer['vip_level'], complaint, stale_hours)
-    ticket_id = new_id('ticket')
-    execute(
-        "INSERT INTO tickets(id,tenant_id,user_id,order_id,category,priority,status,description,assigned_group,sla_due_at,source) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-        (ticket_id, ctx.tenant_id, ctx.user_id, order_id, category, ticket_priority, 'open', description, assigned_group(category), sla_due(ticket_priority), source),
-    )
-    return fetch_one('SELECT * FROM tickets WHERE id=?', (ticket_id,)), True
+        customer = conn.execute(
+            "SELECT * FROM customers WHERE id=? AND tenant_id=?",
+            (ctx.user_id, ctx.tenant_id),
+        ).fetchone()
+        if customer is None:
+            raise PermissionError("CUSTOMER_NOT_FOUND")
+        ticket_priority = priority(category, customer['vip_level'], complaint, stale_hours)
+        ticket_id = new_id('ticket')
+        conn.execute(
+            "INSERT INTO tickets(id,tenant_id,user_id,order_id,category,priority,status,description,assigned_group,sla_due_at,source) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+            (ticket_id, ctx.tenant_id, ctx.user_id, order_id, category, ticket_priority, 'open', description, assigned_group(category), sla_due(ticket_priority), source),
+        )
+        return dict(conn.execute('SELECT * FROM tickets WHERE id=?', (ticket_id,)).fetchone()), True
+
 
 def submit_refund(ctx,order,reason):
     key=f"refund:{ctx.tenant_id}:{order['id']}"; old=fetch_one('SELECT * FROM refund_requests WHERE idempotency_key=?',(key,))

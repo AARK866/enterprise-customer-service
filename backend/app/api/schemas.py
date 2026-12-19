@@ -92,3 +92,13 @@ class TicketItem(BaseModel):
 class TicketCreateResponse(BaseModel):
     created: bool
     ticket: TicketItem
+
+
+class TicketStatusRequest(BaseModel):
+    expected_status: Literal["open", "in_progress", "resolved", "closed", "cancelled"]
+    status: Literal["open", "in_progress", "resolved", "closed", "cancelled"]
+
+
+class TicketStatusResponse(BaseModel):
+    changed: bool
+    ticket: TicketItem

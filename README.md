@@ -114,3 +114,13 @@ git push origin main
 - 支持状态、优先级筛选，以及 `limit` / `offset` 分页。
 - Ticket Center 增加客户切换、筛选和详情弹窗。
 - 详见 `docs/day03.md`。
+
+## Day 04：工单状态机与生命周期管理
+
+- `PATCH /api/v1/tickets/{ticket_id}/status`：客服或管理员按状态机处理本租户工单。
+- open → in_progress → resolved → closed，禁止越级和逆向流转。
+- 校验预期旧状态、避免重复审计，使用 SQLite 事务保证状态和审计一致。
+- 未解决工单（open/in_progress）均参与去重与总览统计。
+- Ticket Center 新增演示客服角色和工单处理按钮。
+- 修复已有的三处前端 TypeScript 构建问题。
+- 详见 `docs/day04.md`。

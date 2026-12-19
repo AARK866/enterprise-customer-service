@@ -1,7 +1,7 @@
 import asyncio,json
 from fastapi import APIRouter,Depends,HTTPException,Path,Query,Response
 from fastapi.responses import StreamingResponse
-from app.api.schemas import ChatRequest,OrderQueryResponse,MockCaseRequest,ApprovalDecision,BadCaseCreate,TicketCreateRequest,TicketCreateResponse,TicketItem
+from app.api.schemas import ChatRequest,OrderQueryResponse,MockCaseRequest,ApprovalDecision,BadCaseCreate,TicketCreateRequest,TicketCreateResponse,TicketItem,TicketStatusRequest,TicketStatusResponse
 from app.core.config import settings
 from app.core.security import SecurityContext,get_security_context
 from app.db.database import fetch_all,fetch_one,execute,loads,dumps
@@ -12,6 +12,7 @@ from app.services.tools import get_logistics,create_ticket,get_customer
 from app.services.order_query import query_order
 from app.services.ticket_service import create_customer_ticket
 from app.services.ticket_query import get_ticket, list_tickets
+from app.services.ticket_status import change_ticket_status, TicketStatusConflict
 from app.services.tasking import create_task,get_task,list_events
 router=APIRouter(prefix='/api/v1')
 
@@ -114,6 +115,26 @@ def ticket_detail(
     return ticket
 
 
+@router.patch('/tickets/{ticket_id}/status', response_model=TicketStatusResponse)
+def update_ticket_status(
+    ticket_id: str,
+    body: TicketStatusRequest,
+    ctx: SecurityContext = Depends(get_security_context),
+):
+    """Advance one step in the ticket lifecycle (support staff only)."""
+    try:
+        ticket, changed = change_ticket_status(
+            ctx, ticket_id, body.expected_status, body.status
+        )
+    except PermissionError as e:
+        raise HTTPException(403, str(e))
+    except LookupError as e:
+        raise HTTPException(404, str(e))
+    except TicketStatusConflict as e:
+        raise HTTPException(409, str(e))
+    return {"changed": changed, "ticket": ticket}
+
+
 @router.post('/tickets', response_model=TicketCreateResponse)
 def create_ticket_endpoint(
     body: TicketCreateRequest,
@@ -160,7 +181,7 @@ def traces(limit:int=300):
     return rows
 @router.get('/dashboard')
 def dashboard():
-    return {'tickets_total':fetch_one('SELECT COUNT(*) c FROM tickets')['c'],'open_tickets':fetch_one("SELECT COUNT(*) c FROM tickets WHERE status='open'")['c'],'refund_total':float(fetch_one('SELECT COALESCE(SUM(amount),0) v FROM refund_requests')['v'] or 0),'waiting_approval':fetch_one("SELECT COUNT(*) c FROM tasks WHERE status='waiting_approval'")['c'],'ticket_by_priority':fetch_all('SELECT priority,COUNT(*) count FROM tickets GROUP BY priority'),'ticket_by_category':fetch_all('SELECT category,COUNT(*) count FROM tickets GROUP BY category')}
+    return {'tickets_total':fetch_one('SELECT COUNT(*) c FROM tickets')['c'],'open_tickets':fetch_one("SELECT COUNT(*) c FROM tickets WHERE status IN ('open','in_progress')")['c'],'refund_total':float(fetch_one('SELECT COALESCE(SUM(amount),0) v FROM refund_requests')['v'] or 0),'waiting_approval':fetch_one("SELECT COUNT(*) c FROM tasks WHERE status='waiting_approval'")['c'],'ticket_by_priority':fetch_all('SELECT priority,COUNT(*) count FROM tickets GROUP BY priority'),'ticket_by_category':fetch_all('SELECT category,COUNT(*) count FROM tickets GROUP BY category')}
 @router.get('/evaluation')
 def evaluation():
     from app.eval.run_eval import evaluate
