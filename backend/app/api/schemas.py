@@ -102,3 +102,26 @@ class TicketStatusRequest(BaseModel):
 class TicketStatusResponse(BaseModel):
     changed: bool
     ticket: TicketItem
+
+
+class LogisticsSnapshot(BaseModel):
+    order_id: str
+    status: str
+    last_event: str | None = None
+    last_update_hours: int | None = None
+    updated_at: str | None = None
+
+
+class LogisticsAssessment(BaseModel):
+    classification: Literal["normal", "abnormal", "not_shipped", "delivered", "unknown"]
+    reason_code: str
+    threshold_hours: int
+    message: str
+
+
+class LogisticsQueryResponse(BaseModel):
+    order_id: str
+    shipment_status: str
+    tracking_no: str | None = None
+    logistics: LogisticsSnapshot | None = None
+    assessment: LogisticsAssessment

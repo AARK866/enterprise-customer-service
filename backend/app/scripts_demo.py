@@ -2,7 +2,7 @@
 from app.scripts_seed import seed
 from app.core.security import SecurityContext
 from app.services.router import route_intent
-from app.services.tools import get_logistics,create_ticket
+from app.services.logistics_service import handle_logistics_query
 from app.services.tasking import create_task,get_task
 from app.worker import run_once
 
@@ -19,8 +19,8 @@ def main():
     for uid,msg in CASES:
         route=route_intent(msg); print('\n',uid,msg,'=>',route)
         if route['intent']=='logistics_query':
-            ctx=SecurityContext(uid,'TENANT-DEMO','customer'); log=get_logistics(route['order_id'],ctx); print('logistics=',log)
-            if log and log['last_update_hours']>=24: print('ticket=',create_ticket(ctx,route['order_id'],'logistics_abnormal',msg,stale_hours=log['last_update_hours']))
+            ctx=SecurityContext(uid,'TENANT-DEMO','customer')
+            print('logistics=', handle_logistics_query(route['order_id'], ctx))
         else:
             ctx=SecurityContext(uid,'TENANT-DEMO','customer'); task=create_task(ctx,route['intent'],{'message':msg,'order_id':route['order_id'],'role':'customer'}); run_once(); print('task=',get_task(task['task_id']))
 if __name__=='__main__': main()

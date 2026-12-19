@@ -22,7 +22,7 @@ def get_refunds(order_id,ctx):
 
 def priority(category, vip_level, complaint=False, stale_hours=0):
     if complaint and vip_level=='vip': return 'P1'
-    if category in {'refund_failed','payment_issue'} or stale_hours>=24: return 'P2'
+    if category in {'refund_failed','payment_issue','logistics_abnormal'} or stale_hours>=24: return 'P2'
     return 'P3'
 
 def sla_due(p):

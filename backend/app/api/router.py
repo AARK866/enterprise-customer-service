@@ -1,14 +1,14 @@
 import asyncio,json
 from fastapi import APIRouter,Depends,HTTPException,Path,Query,Response
 from fastapi.responses import StreamingResponse
-from app.api.schemas import ChatRequest,OrderQueryResponse,MockCaseRequest,ApprovalDecision,BadCaseCreate,TicketCreateRequest,TicketCreateResponse,TicketItem,TicketStatusRequest,TicketStatusResponse
+from app.api.schemas import ChatRequest,OrderQueryResponse,MockCaseRequest,ApprovalDecision,BadCaseCreate,TicketCreateRequest,TicketCreateResponse,TicketItem,TicketStatusRequest,TicketStatusResponse,LogisticsQueryResponse
 from app.core.config import settings
 from app.core.security import SecurityContext,get_security_context
 from app.db.database import fetch_all,fetch_one,execute,loads,dumps
 from app.fixtures.mock_data import MOCK_CASES
 from app.rag.hybrid import retrieve
 from app.services.router import route_intent
-from app.services.tools import get_logistics,create_ticket,get_customer
+from app.services.logistics_service import lookup_logistics, handle_logistics_query
 from app.services.order_query import query_order
 from app.services.ticket_service import create_customer_ticket
 from app.services.ticket_query import get_ticket, list_tickets
@@ -42,6 +42,20 @@ def order_detail(
         raise HTTPException(404, str(e))
 
 
+@router.get('/orders/{order_id}/logistics', response_model=LogisticsQueryResponse)
+def order_logistics(
+    order_id: str = Path(pattern=r"^O\d{5}$", description="订单编号，例如 O10001"),
+    ctx: SecurityContext = Depends(get_security_context),
+):
+    """查询物流快照和异常判断，不自动建单。"""
+    try:
+        return lookup_logistics(order_id, ctx)
+    except PermissionError as e:
+        raise HTTPException(403, str(e))
+    except ValueError as e:
+        raise HTTPException(404, str(e))
+
+
 @router.post('/chat')
 def chat(body:ChatRequest,ctx:SecurityContext=Depends(get_security_context)): return _chat(body,ctx)
 def _chat(body,ctx):
@@ -55,11 +69,7 @@ def _chat(body,ctx):
             order = query_order(oid, ctx)
             return {'mode':'direct_tool','intent':intent,'order':order,'answer':f"订单 {order['id']} 当前状态为 {order['status']}，订单金额为 {order['amount']:.2f} 元。"}
         if intent=='logistics_query':
-            log=get_logistics(oid,ctx)
-            if not log:return {'mode':'direct_tool','intent':intent,'answer':'该订单暂无物流信息。'}
-            ticket=None
-            if int(log['last_update_hours'])>=24: ticket=create_ticket(ctx,oid,'logistics_abnormal',body.message,stale_hours=int(log['last_update_hours']))
-            return {'mode':'direct_tool','intent':intent,'logistics':log,'ticket':ticket,'answer':f"当前物流状态 {log['status']}，最后节点：{log['last_event']}。"+(f" 已创建工单 {ticket['id']}。" if ticket else '')}
+            return handle_logistics_query(oid, ctx)
     except PermissionError as e: raise HTTPException(403,str(e))
     except ValueError as e: raise HTTPException(404,str(e))
     return {'mode':'workflow','intent':intent,**create_task(ctx,intent,{'message':body.message,'order_id':oid,'role':ctx.role})}
