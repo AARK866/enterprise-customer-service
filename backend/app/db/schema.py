@@ -7,6 +7,16 @@ CREATE TABLE IF NOT EXISTS knowledge(id TEXT PRIMARY KEY,category TEXT,product_t
 CREATE TABLE IF NOT EXISTS refund_requests(id TEXT PRIMARY KEY,tenant_id TEXT,user_id TEXT,order_id TEXT,idempotency_key TEXT UNIQUE,amount REAL,status TEXT,external_refund_id TEXT,reason TEXT,created_at TEXT DEFAULT CURRENT_TIMESTAMP);
 CREATE TABLE IF NOT EXISTS tickets(id TEXT PRIMARY KEY,tenant_id TEXT,user_id TEXT,order_id TEXT,category TEXT,priority TEXT,status TEXT,description TEXT,assigned_group TEXT,sla_due_at TEXT,source TEXT,created_at TEXT DEFAULT CURRENT_TIMESTAMP);
 CREATE TABLE IF NOT EXISTS tasks(id TEXT PRIMARY KEY,trace_id TEXT,tenant_id TEXT,user_id TEXT,intent TEXT,status TEXT,current_step TEXT,payload_json TEXT,result_json TEXT,error TEXT,created_at TEXT DEFAULT CURRENT_TIMESTAMP,updated_at TEXT DEFAULT CURRENT_TIMESTAMP);
+CREATE TABLE IF NOT EXISTS refund_task_keys(
+ tenant_id TEXT NOT NULL,
+ user_id TEXT NOT NULL,
+ idempotency_key TEXT NOT NULL,
+ request_hash TEXT NOT NULL,
+ task_id TEXT NOT NULL UNIQUE,
+ created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+ PRIMARY KEY(tenant_id,user_id,idempotency_key),
+ FOREIGN KEY(task_id) REFERENCES tasks(id) ON DELETE CASCADE
+);
 CREATE TABLE IF NOT EXISTS task_events(id INTEGER PRIMARY KEY AUTOINCREMENT,task_id TEXT,event_type TEXT,payload_json TEXT,created_at TEXT DEFAULT CURRENT_TIMESTAMP);
 CREATE TABLE IF NOT EXISTS approval_records(id TEXT PRIMARY KEY,task_id TEXT,order_id TEXT,approver_role TEXT,sequence_no INTEGER,status TEXT,approver_user_id TEXT,comment TEXT,created_at TEXT DEFAULT CURRENT_TIMESTAMP,updated_at TEXT DEFAULT CURRENT_TIMESTAMP);
 CREATE TABLE IF NOT EXISTS trace_steps(id INTEGER PRIMARY KEY AUTOINCREMENT,trace_id TEXT,node TEXT,status TEXT,latency_ms INTEGER,input_json TEXT,output_json TEXT,error TEXT,created_at TEXT DEFAULT CURRENT_TIMESTAMP);

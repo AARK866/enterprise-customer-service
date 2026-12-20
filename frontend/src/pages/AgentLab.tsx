@@ -15,6 +15,12 @@ export default function AgentLab() {
   const [busy, setBusy] = useState(false);
   const es = useRef<EventSource | null>(null);
   const request = useRef(0);
+  const refundKey = useRef<string | undefined>(undefined);
+
+  function newRequest() {
+    refundKey.current = undefined;
+    reset();
+  }
 
   useEffect(() => {
     api.get('/mock-cases').then(r => setCases(r.data)).catch(() => toast.error('案例加载失败'));
@@ -31,7 +37,7 @@ export default function AgentLab() {
   }
 
   function choose(k: string) {
-    reset();
+    newRequest();
     setCaseKey(k);
     const c = cases.find(x => x.case_key === k);
     if (c) { setUser(c.user_id); setText(c.message); }
@@ -63,11 +69,19 @@ export default function AgentLab() {
     const generation = request.current;
     setBusy(true);
     try {
-      const r = await api.post('/chat', { message: text }, { headers: headers(user) });
+      refundKey.current ??= Array.from(crypto.getRandomValues(new Uint8Array(16)),
+        n => n.toString(16).padStart(2, '0')).join('');
+      const r = await api.post('/chat', { message: text }, {
+        headers: { ...headers(user), 'Idempotency-Key': refundKey.current },
+      });
       if (request.current !== generation) return;
       setResult(r.data);
       if (r.data.task_id) {
         const id = r.data.task_id;
+        if (r.data.idempotent_reuse) {
+          void refreshTask(id, generation);
+          if (!['pending', 'running', 'resume_pending'].includes(r.data.status)) return;
+        }
         const source = new EventSource(`/api/v1/tasks/${id}/events`);
         es.current = source;
         source.onmessage = e => {
@@ -98,11 +112,13 @@ export default function AgentLab() {
           <Space direction="vertical" style={{ width: '100%' }}>
             <Select style={{ width: '100%' }} value={caseKey} onChange={choose}
               options={cases.map(x => ({ value: x.case_key, label: x.title }))}/>
-            <Select value={user} onChange={u => { reset(); setUser(u); }} style={{ width: '100%' }}
+            <Select value={user} onChange={u => { newRequest(); setUser(u); }} style={{ width: '100%' }}
               options={['U1001','U1002','U1003','U1004','U1005'].map(x => ({ value: x, label: x }))}/>
-            <Input.TextArea rows={7} value={text} onChange={e => { reset(); setText(e.target.value); }}/>
+            <Input.TextArea rows={7} value={text} onChange={e => { newRequest(); setText(e.target.value); }}/>
             <Button block disabled={busy} onClick={checkRefund}>退款资格预检（只读）</Button>
             <Button type="primary" block disabled={busy} onClick={run}>运行客服请求</Button>
+            <Button block disabled={busy} onClick={newRequest}>开启新请求</Button>
+            <Typography.Text type="secondary">退款请求原样重试复用同一任务；开启新请求才生成新的请求 Key。</Typography.Text>
           </Space>
         </Card>
         {preview && <Card title="退款预检" style={{ marginTop: 16 }}>
@@ -112,6 +128,8 @@ export default function AgentLab() {
           {result.intent === 'logistics_query' && result.assessment && <LogisticsResult result={result}/>}
           {taskResult?.assessment && <RefundAssessment assessment={taskResult.assessment} outcome={taskResult.outcome} answer={taskResult.answer}/>}
           {result.task?.status === 'failed' && <Alert type="error" message="任务失败" description={result.task.error}/>}
+          {result.idempotent_reuse && <Alert type="info" showIcon message="幂等复用：未创建新任务" style={{ marginBottom: 12 }}/>}
+          {taskResult?.refund && <Typography.Paragraph type="secondary">退款单已受理，最新状态请到 Refund Center 查询。</Typography.Paragraph>}
           {result.task_id && <Space style={{ marginBottom: 12 }}>
             <Tag>{result.task?.status || result.status}</Tag>
             <Button onClick={() => refreshTask(result.task_id)}>刷新任务结果</Button>

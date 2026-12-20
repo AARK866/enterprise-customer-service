@@ -147,3 +147,27 @@ class RefundAssessment(BaseModel):
     risk: RefundRisk
     decision: Literal["auto_refund", "human_approval", "manual_review", "duplicate_blocked"]
     approval_chain: list[str]
+
+
+class RefundItem(BaseModel):
+    id: str
+    tenant_id: str
+    user_id: str
+    order_id: str
+    idempotency_key: str | None = None
+    amount: float
+    status: str
+    external_refund_id: str | None = None
+    reason: str | None = None
+    created_at: str | None = None
+
+
+class RefundStatusRequest(BaseModel):
+    expected_status: Literal["accepted", "processing", "succeeded", "failed"]
+    status: Literal["accepted", "processing", "succeeded", "failed"]
+    comment: str = Field(default="", max_length=500)
+
+
+class RefundStatusResponse(BaseModel):
+    changed: bool
+    refund: RefundItem

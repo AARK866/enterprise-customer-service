@@ -142,3 +142,12 @@ git push origin main
 - LangGraph 与无 LangGraph 的 fallback 统一执行退款决策；退款写入与订单状态变更放在同一 SQLite 事务，审批后重新验证订单、金额和风险。
 - Agent Lab 增加退款预检和风险结果卡片，Human Review / Refund Center 使用演示客服身份请求本租户数据。
 - 本日无新依赖与数据库迁移，不连接真实支付渠道。需同时运行 API 和 Worker。详见 `docs/day06.md`。
+
+## Day 07：模拟退款执行、幂等请求与退款状态管理
+
+- `POST /api/v1/chat` 的退款请求支持可选 `Idempotency-Key`：同租户、同客户、同 Key、同请求复用原任务，变更请求内容返回 409。原有订单级退款唯一约束继续生效。
+- 新增 `GET /api/v1/refunds/{refund_id}`、`PATCH /api/v1/refunds/{refund_id}/status`；列表支持按状态筛选。
+- 模拟退款状态：accepted → processing → succeeded / failed；状态、订单支付状态及审计同一事务提交，禁止跳级与逆向流转。
+- Agent Lab 保留同次请求的幂等 Key，可明确开启新请求；Refund Center 可查看详情、模拟处理结果及筛选状态。
+- 新增一张退款请求幂等映射表，API 启动时自动建表，不删除或覆盖已有数据。退款总览金额仅统计模拟成功退款。
+- 无新增依赖、未接入真实支付渠道。详见 `docs/day07.md`。

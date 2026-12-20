@@ -1,6 +1,6 @@
 """Read-only assessment and guarded mock refund submission."""
 from app.core.security import SecurityContext
-from app.db.database import connect
+from app.db.database import connect, dumps
 from app.services.rules import (
     approval_chain, refund_decision, refund_eligibility, refund_risk, valid_amount,
 )
@@ -81,5 +81,11 @@ def submit_checked_refund(ctx, order_id, reason, *, approved_assessment=None, ap
         )
         conn.execute("UPDATE orders SET status='refund_processing' WHERE id=? AND tenant_id=?",
                      (order_id, ctx.tenant_id))
+        conn.execute(
+            "INSERT INTO audit_logs(trace_id,actor_id,action,detail_json) VALUES(?,?,?,?)",
+            (new_id("trace"), ctx.user_id, "refund_mock_submitted",
+             dumps({"refund_id": rid, "tenant_id": ctx.tenant_id, "order_id": order_id,
+                    "amount": current["amount"], "status": "accepted", "reason": reason})),
+        )
         row = conn.execute("SELECT * FROM refund_requests WHERE id=?", (rid,)).fetchone()
         return current, {**dict(row), "idempotent_reuse": False}

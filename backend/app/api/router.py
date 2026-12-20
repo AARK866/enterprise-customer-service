@@ -1,7 +1,7 @@
 import asyncio,json
-from fastapi import APIRouter,Depends,HTTPException,Path,Query,Response
+from fastapi import APIRouter,Depends,HTTPException,Path,Query,Response,Header
 from fastapi.responses import StreamingResponse
-from app.api.schemas import ChatRequest,OrderQueryResponse,MockCaseRequest,ApprovalDecision,BadCaseCreate,TicketCreateRequest,TicketCreateResponse,TicketItem,TicketStatusRequest,TicketStatusResponse,LogisticsQueryResponse,RefundAssessment
+from app.api.schemas import ChatRequest,OrderQueryResponse,MockCaseRequest,ApprovalDecision,BadCaseCreate,TicketCreateRequest,TicketCreateResponse,TicketItem,TicketStatusRequest,TicketStatusResponse,LogisticsQueryResponse,RefundAssessment,RefundItem,RefundStatusRequest,RefundStatusResponse
 from app.core.config import settings
 from app.core.security import SecurityContext,get_security_context
 from app.db.database import fetch_all,fetch_one,execute,loads,dumps,connect
@@ -11,10 +11,11 @@ from app.services.router import route_intent
 from app.services.logistics_service import lookup_logistics, handle_logistics_query
 from app.services.order_query import query_order
 from app.services.refund_service import assess_refund
+from app.services.refund_lifecycle import get_refund, change_refund_status, RefundStatusConflict
 from app.services.ticket_service import create_customer_ticket
 from app.services.ticket_query import get_ticket, list_tickets
 from app.services.ticket_status import change_ticket_status, TicketStatusConflict
-from app.services.tasking import create_task,get_task,list_events
+from app.services.tasking import create_task,get_task,list_events,IdempotencyConflict
 router=APIRouter(prefix='/api/v1')
 
 @router.get('/runtime')
@@ -72,8 +73,13 @@ def refund_assessment(
 
 
 @router.post('/chat')
-def chat(body:ChatRequest,ctx:SecurityContext=Depends(get_security_context)): return _chat(body,ctx)
-def _chat(body,ctx):
+def chat(
+    body:ChatRequest,
+    ctx:SecurityContext=Depends(get_security_context),
+    idempotency_key: str | None = Header(default=None, alias='Idempotency-Key', pattern=r'^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$'),
+):
+    return _chat(body,ctx,idempotency_key)
+def _chat(body,ctx,idempotency_key=None):
     r=route_intent(body.message); intent=r['intent']; oid=r.get('order_id')
     if intent=='faq':
         docs=retrieve(body.message,top_n=3); answer=docs[0]['content'] if docs else '当前知识库没有足够依据。'; return {'mode':'direct_rag','intent':intent,'answer':answer,'citations':[{'title':x['title'],'version':x['version']} for x in docs]}
@@ -90,7 +96,11 @@ def _chat(body,ctx):
             assess_refund(oid, ctx)  # Reject unauthorized requests before creating tasks.
     except PermissionError as e: raise HTTPException(403,str(e))
     except ValueError as e: raise HTTPException(404,str(e))
-    return {'mode':'workflow','intent':intent,**create_task(ctx,intent,{'message':body.message,'order_id':oid,'role':ctx.role})}
+    try:
+        return {'mode':'workflow','intent':intent,**create_task(
+            ctx,intent,{'message':body.message,'order_id':oid,'role':ctx.role},idempotency_key)}
+    except IdempotencyConflict as e:
+        raise HTTPException(409,str(e))
 
 @router.get('/tasks/{task_id}')
 def task(task_id):
@@ -182,12 +192,38 @@ def create_ticket_endpoint(
     response.status_code = 201 if created else 200
     return {"created": created, "ticket": ticket}
 @router.get('/refunds')
-def refunds(ctx: SecurityContext=Depends(get_security_context)):
+def refunds(
+    ctx: SecurityContext=Depends(get_security_context),
+    status: str | None = Query(default=None, pattern=r'^(accepted|processing|succeeded|failed)$'),
+):
+    if ctx.role not in {'customer','agent','admin'}: raise HTTPException(403,'REFUND_ROLE_NOT_ALLOWED')
+    sql='SELECT * FROM refund_requests WHERE tenant_id=?'
+    params=[ctx.tenant_id]
     if ctx.role == 'customer':
-        return fetch_all('SELECT * FROM refund_requests WHERE tenant_id=? AND user_id=? ORDER BY created_at DESC',
-                         (ctx.tenant_id,ctx.user_id))
-    if ctx.role not in {'agent','admin'}: raise HTTPException(403,'REFUND_ROLE_NOT_ALLOWED')
-    return fetch_all('SELECT * FROM refund_requests WHERE tenant_id=? ORDER BY created_at DESC',(ctx.tenant_id,))
+        sql+=' AND user_id=?'
+        params.append(ctx.user_id)
+    if status:
+        sql+=' AND status=?'
+        params.append(status)
+    return fetch_all(sql+' ORDER BY created_at DESC,id DESC',tuple(params))
+
+
+@router.get('/refunds/{refund_id}',response_model=RefundItem)
+def refund_detail(refund_id:str,ctx:SecurityContext=Depends(get_security_context)):
+    try:
+        return get_refund(ctx,refund_id)
+    except LookupError as e: raise HTTPException(404,str(e))
+    except PermissionError as e: raise HTTPException(403,str(e))
+
+
+@router.patch('/refunds/{refund_id}/status',response_model=RefundStatusResponse)
+def refund_status(refund_id:str,body:RefundStatusRequest,ctx:SecurityContext=Depends(get_security_context)):
+    try:
+        refund,changed=change_refund_status(ctx,refund_id,body.expected_status,body.status,body.comment)
+        return {'refund':refund,'changed':changed}
+    except LookupError as e: raise HTTPException(404,str(e))
+    except PermissionError as e: raise HTTPException(403,str(e))
+    except RefundStatusConflict as e: raise HTTPException(409,str(e))
 
 
 @router.get('/approvals')
@@ -234,7 +270,7 @@ def traces(limit:int=300):
     return rows
 @router.get('/dashboard')
 def dashboard():
-    return {'tickets_total':fetch_one('SELECT COUNT(*) c FROM tickets')['c'],'open_tickets':fetch_one("SELECT COUNT(*) c FROM tickets WHERE status IN ('open','in_progress')")['c'],'refund_total':float(fetch_one('SELECT COALESCE(SUM(amount),0) v FROM refund_requests')['v'] or 0),'waiting_approval':fetch_one("SELECT COUNT(*) c FROM tasks WHERE status='waiting_approval'")['c'],'ticket_by_priority':fetch_all('SELECT priority,COUNT(*) count FROM tickets GROUP BY priority'),'ticket_by_category':fetch_all('SELECT category,COUNT(*) count FROM tickets GROUP BY category')}
+    return {'tickets_total':fetch_one('SELECT COUNT(*) c FROM tickets')['c'],'open_tickets':fetch_one("SELECT COUNT(*) c FROM tickets WHERE status IN ('open','in_progress')")['c'],'refund_total':float(fetch_one("SELECT COALESCE(SUM(amount),0) v FROM refund_requests WHERE status='succeeded'")['v'] or 0),'waiting_approval':fetch_one("SELECT COUNT(*) c FROM tasks WHERE status='waiting_approval'")['c'],'ticket_by_priority':fetch_all('SELECT priority,COUNT(*) count FROM tickets GROUP BY priority'),'ticket_by_category':fetch_all('SELECT category,COUNT(*) count FROM tickets GROUP BY category')}
 @router.get('/evaluation')
 def evaluation():
     from app.eval.run_eval import evaluate
