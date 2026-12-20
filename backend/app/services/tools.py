@@ -18,7 +18,7 @@ def get_logistics(order_id, ctx):
     get_order(order_id,ctx); return fetch_one('SELECT * FROM logistics WHERE order_id=?',(order_id,))
 
 def get_refunds(order_id,ctx):
-    get_order(order_id,ctx); return fetch_all('SELECT * FROM refund_requests WHERE order_id=? ORDER BY created_at DESC',(order_id,))
+    get_order(order_id,ctx); return fetch_all('SELECT * FROM refund_requests WHERE order_id=? AND tenant_id=? ORDER BY created_at DESC',(order_id,ctx.tenant_id))
 
 def priority(category, vip_level, complaint=False, stale_hours=0):
     if complaint and vip_level=='vip': return 'P1'
@@ -66,10 +66,10 @@ def create_ticket_with_result(ctx, order_id, category, description, complaint=Fa
         return dict(conn.execute('SELECT * FROM tickets WHERE id=?', (ticket_id,)).fetchone()), True
 
 
-def submit_refund(ctx,order,reason):
-    key=f"refund:{ctx.tenant_id}:{order['id']}"; old=fetch_one('SELECT * FROM refund_requests WHERE idempotency_key=?',(key,))
-    if old: return {**old,'idempotent_reuse':True}
-    rid=new_id('refund'); external='RF-'+rid[-8:].upper()
-    execute('''INSERT INTO refund_requests(id,tenant_id,user_id,order_id,idempotency_key,amount,status,external_refund_id,reason) VALUES(?,?,?,?,?,?,?,?,?)''',(rid,ctx.tenant_id,ctx.user_id,order['id'],key,order['amount'],'accepted',external,reason))
-    execute("UPDATE orders SET status='refund_processing' WHERE id=?",(order['id'],))
-    return {**fetch_one('SELECT * FROM refund_requests WHERE id=?',(rid,)),'idempotent_reuse':False}
+def submit_refund(ctx, order, reason):
+    """Compatibility wrapper: only low-risk, eligible mock refunds can execute."""
+    from app.services.refund_service import submit_checked_refund
+    assessment, refund = submit_checked_refund(ctx, order["id"], reason)
+    if refund is None:
+        raise ValueError("REFUND_NOT_ALLOWED:" + assessment["decision"])
+    return refund

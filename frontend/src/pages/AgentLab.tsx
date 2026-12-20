@@ -1,2 +1,128 @@
-import {useEffect,useRef,useState} from 'react';import {Alert,Button,Card,Col,Input,Row,Select,Space,Tag,Timeline,Typography,message as toast} from 'antd';import {api,headers} from '../api/client';import LogisticsResult from '../components/LogisticsResult';
-export default function AgentLab(){const[cases,setCases]=useState<any[]>([]);const[caseKey,setCaseKey]=useState('logistics_stale');const[user,setUser]=useState('U1001');const[text,setText]=useState('订单 O10001 物流两天没更新，到底怎么回事？');const[result,setResult]=useState<any>();const[events,setEvents]=useState<any[]>([]);const es=useRef<EventSource | null>(null);useEffect(()=>{api.get('/mock-cases').then(r=>setCases(r.data))},[]);function choose(k:string){setCaseKey(k);const c=cases.find(x=>x.case_key===k);if(c){setUser(c.user_id);setText(c.message)}}async function run(){setEvents([]);setResult(undefined);try{const r=await api.post('/chat',{message:text},{headers:headers(user)});setResult(r.data);if(r.data.task_id){const source=new EventSource(`/api/v1/tasks/${r.data.task_id}/events`);es.current=source;source.onmessage=e=>{const x=JSON.parse(e.data);setEvents(v=>[...v,x]);if(x.event_type==='task_completed'){source.close();api.get(`/tasks/${r.data.task_id}`).then(t=>setResult((old:any)=>({...old,task:t.data})))}}}}catch(e:any){toast.error(e?.response?.data?.detail||String(e))}}return <><Typography.Title level={3}>Customer Service Agent Lab</Typography.Title><Row gutter={16}><Col span={9}><Card title="Mock / 自定义请求"><Space direction="vertical" style={{width:'100%'}}><Select style={{width:'100%'}} value={caseKey} onChange={choose} options={cases.map(x=>({value:x.case_key,label:x.title}))}/><Select value={user} onChange={setUser} style={{width:'100%'}} options={['U1001','U1002','U1003','U1004','U1005'].map(x=>({value:x,label:x}))}/><Input.TextArea rows={7} value={text} onChange={e=>setText(e.target.value)}/><Button type="primary" block onClick={run}>运行客服请求</Button></Space></Card>{result&&<Card title="结果" style={{marginTop:16}}>{result.intent==='logistics_query'&&result.assessment&&<LogisticsResult result={result}/> }<pre style={{whiteSpace:'pre-wrap'}}>{JSON.stringify(result,null,2)}</pre></Card>}</Col><Col span={15}><Card title="Workflow Timeline"><Timeline items={events.map(e=>({children:<><Tag>{e.event_type}</Tag>{e.node||e.intent||e.status||''}</>}))}/>{events.length===0&&<Alert type="info" message="简单 FAQ / 订单 / 物流查询可能直接走 RAG 或 Tool，不进入 Agent Workflow。退款和投诉会创建后台任务。"/>}</Card></Col></Row></>}
+import { useEffect, useRef, useState } from 'react';
+import { Alert, Button, Card, Col, Input, Row, Select, Space, Tag, Timeline, Typography, message as toast } from 'antd';
+import { api, headers } from '../api/client';
+import LogisticsResult from '../components/LogisticsResult';
+import RefundAssessment, { type Assessment } from '../components/RefundAssessment';
+
+export default function AgentLab() {
+  const [cases, setCases] = useState<any[]>([]);
+  const [caseKey, setCaseKey] = useState('logistics_stale');
+  const [user, setUser] = useState('U1001');
+  const [text, setText] = useState('订单 O10001 物流两天没更新，到底怎么回事？');
+  const [result, setResult] = useState<any>();
+  const [preview, setPreview] = useState<Assessment>();
+  const [events, setEvents] = useState<any[]>([]);
+  const [busy, setBusy] = useState(false);
+  const es = useRef<EventSource | null>(null);
+  const request = useRef(0);
+
+  useEffect(() => {
+    api.get('/mock-cases').then(r => setCases(r.data)).catch(() => toast.error('案例加载失败'));
+    return () => { es.current?.close(); request.current++; };
+  }, []);
+
+  function reset() {
+    es.current?.close();
+    request.current++;
+    setResult(undefined);
+    setPreview(undefined);
+    setEvents([]);
+    setBusy(false);
+  }
+
+  function choose(k: string) {
+    reset();
+    setCaseKey(k);
+    const c = cases.find(x => x.case_key === k);
+    if (c) { setUser(c.user_id); setText(c.message); }
+  }
+
+  async function refreshTask(id: string, generation = request.current) {
+    try {
+      const t = await api.get(`/tasks/${id}`, { headers: headers(user) });
+      if (request.current === generation) setResult((old: any) => old?.task_id === id ? { ...old, task: t.data } : old);
+    } catch (e: any) { if (request.current === generation) toast.error(e?.response?.data?.detail || '任务加载失败'); }
+  }
+
+  async function checkRefund() {
+    const orderId = text.toUpperCase().match(/(?<![A-Z0-9])O\d{5}(?![A-Z0-9])/)?.[0];
+    if (!orderId) { toast.warning('请输入订单号，例如 O10002'); return; }
+    reset();
+    const generation = request.current;
+    setBusy(true);
+    try {
+      const r = await api.get(`/orders/${orderId}/refund-assessment`, { headers: headers(user) });
+      if (request.current === generation) setPreview(r.data);
+    } catch (e: any) {
+      if (request.current === generation) toast.error(e?.response?.data?.detail || '预检失败');
+    } finally { if (request.current === generation) setBusy(false); }
+  }
+
+  async function run() {
+    reset();
+    const generation = request.current;
+    setBusy(true);
+    try {
+      const r = await api.post('/chat', { message: text }, { headers: headers(user) });
+      if (request.current !== generation) return;
+      setResult(r.data);
+      if (r.data.task_id) {
+        const id = r.data.task_id;
+        const source = new EventSource(`/api/v1/tasks/${id}/events`);
+        es.current = source;
+        source.onmessage = e => {
+          if (request.current !== generation) { source.close(); return; }
+          const x = JSON.parse(e.data);
+          setEvents(v => [...v, x]);
+          if (['task_completed', 'human_review_required', 'task_failed'].includes(x.event_type)) {
+            source.close();
+            void refreshTask(id, generation);
+          }
+        };
+        source.onerror = () => {
+          source.close();
+          if (request.current === generation) void refreshTask(id, generation);
+        };
+      }
+    } catch (e: any) {
+      if (request.current === generation) toast.error(e?.response?.data?.detail || String(e));
+    } finally { if (request.current === generation) setBusy(false); }
+  }
+
+  const taskResult = result?.task?.result;
+  return <>
+    <Typography.Title level={3}>Customer Service Agent Lab</Typography.Title>
+    <Row gutter={16}>
+      <Col xs={24} lg={10}>
+        <Card title="Mock / 自定义请求">
+          <Space direction="vertical" style={{ width: '100%' }}>
+            <Select style={{ width: '100%' }} value={caseKey} onChange={choose}
+              options={cases.map(x => ({ value: x.case_key, label: x.title }))}/>
+            <Select value={user} onChange={u => { reset(); setUser(u); }} style={{ width: '100%' }}
+              options={['U1001','U1002','U1003','U1004','U1005'].map(x => ({ value: x, label: x }))}/>
+            <Input.TextArea rows={7} value={text} onChange={e => { reset(); setText(e.target.value); }}/>
+            <Button block disabled={busy} onClick={checkRefund}>退款资格预检（只读）</Button>
+            <Button type="primary" block disabled={busy} onClick={run}>运行客服请求</Button>
+          </Space>
+        </Card>
+        {preview && <Card title="退款预检" style={{ marginTop: 16 }}>
+          <RefundAssessment assessment={preview} preview />
+        </Card>}
+        {result && <Card title="结果" style={{ marginTop: 16 }}>
+          {result.intent === 'logistics_query' && result.assessment && <LogisticsResult result={result}/>}
+          {taskResult?.assessment && <RefundAssessment assessment={taskResult.assessment} outcome={taskResult.outcome} answer={taskResult.answer}/>}
+          {result.task?.status === 'failed' && <Alert type="error" message="任务失败" description={result.task.error}/>}
+          {result.task_id && <Space style={{ marginBottom: 12 }}>
+            <Tag>{result.task?.status || result.status}</Tag>
+            <Button onClick={() => refreshTask(result.task_id)}>刷新任务结果</Button>
+          </Space>}
+          <pre style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{JSON.stringify(result,null,2)}</pre>
+        </Card>}
+      </Col>
+      <Col xs={24} lg={14}><Card title="Workflow Timeline">
+        <Timeline items={events.map(e => ({ children: <><Tag>{e.event_type}</Tag>{e.node || e.intent || e.status || ''}</> }))}/>
+        {events.length === 0 && <Alert type="info" message="退款预检不会创建任务；运行退款请求后由 Worker 执行工作流。"/>}
+      </Card></Col>
+    </Row>
+  </>;
+}

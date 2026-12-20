@@ -125,3 +125,25 @@ class LogisticsQueryResponse(BaseModel):
     tracking_no: str | None = None
     logistics: LogisticsSnapshot | None = None
     assessment: LogisticsAssessment
+
+
+class RefundEligibility(BaseModel):
+    eligible: bool
+    reason: str
+    message: str
+
+
+class RefundRisk(BaseModel):
+    score: int = Field(ge=0, le=100)
+    risk_level: Literal["low", "medium", "high"]
+    reasons: list[str]
+
+
+class RefundAssessment(BaseModel):
+    order_id: str
+    amount: float | None
+    policy_version: str
+    eligibility: RefundEligibility
+    risk: RefundRisk
+    decision: Literal["auto_refund", "human_approval", "manual_review", "duplicate_blocked"]
+    approval_chain: list[str]

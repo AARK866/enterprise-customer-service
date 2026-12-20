@@ -1,15 +1,16 @@
 import asyncio,json
 from fastapi import APIRouter,Depends,HTTPException,Path,Query,Response
 from fastapi.responses import StreamingResponse
-from app.api.schemas import ChatRequest,OrderQueryResponse,MockCaseRequest,ApprovalDecision,BadCaseCreate,TicketCreateRequest,TicketCreateResponse,TicketItem,TicketStatusRequest,TicketStatusResponse,LogisticsQueryResponse
+from app.api.schemas import ChatRequest,OrderQueryResponse,MockCaseRequest,ApprovalDecision,BadCaseCreate,TicketCreateRequest,TicketCreateResponse,TicketItem,TicketStatusRequest,TicketStatusResponse,LogisticsQueryResponse,RefundAssessment
 from app.core.config import settings
 from app.core.security import SecurityContext,get_security_context
-from app.db.database import fetch_all,fetch_one,execute,loads,dumps
+from app.db.database import fetch_all,fetch_one,execute,loads,dumps,connect
 from app.fixtures.mock_data import MOCK_CASES
 from app.rag.hybrid import retrieve
 from app.services.router import route_intent
 from app.services.logistics_service import lookup_logistics, handle_logistics_query
 from app.services.order_query import query_order
+from app.services.refund_service import assess_refund
 from app.services.ticket_service import create_customer_ticket
 from app.services.ticket_query import get_ticket, list_tickets
 from app.services.ticket_status import change_ticket_status, TicketStatusConflict
@@ -56,6 +57,20 @@ def order_logistics(
         raise HTTPException(404, str(e))
 
 
+@router.get('/orders/{order_id}/refund-assessment', response_model=RefundAssessment)
+def refund_assessment(
+    order_id: str = Path(pattern=r"^O\d{5}$", description="订单编号，例如 O10002"),
+    ctx: SecurityContext = Depends(get_security_context),
+):
+    """Read-only: evaluate eligibility and risk without creating a task or refund."""
+    try:
+        return assess_refund(order_id, ctx)
+    except PermissionError as e:
+        raise HTTPException(403, str(e))
+    except ValueError as e:
+        raise HTTPException(404, str(e))
+
+
 @router.post('/chat')
 def chat(body:ChatRequest,ctx:SecurityContext=Depends(get_security_context)): return _chat(body,ctx)
 def _chat(body,ctx):
@@ -70,6 +85,9 @@ def _chat(body,ctx):
             return {'mode':'direct_tool','intent':intent,'order':order,'answer':f"订单 {order['id']} 当前状态为 {order['status']}，订单金额为 {order['amount']:.2f} 元。"}
         if intent=='logistics_query':
             return handle_logistics_query(oid, ctx)
+        if intent=='refund':
+            if ctx.role!='customer': raise PermissionError('CUSTOMER_ROLE_REQUIRED')
+            assess_refund(oid, ctx)  # Reject unauthorized requests before creating tasks.
     except PermissionError as e: raise HTTPException(403,str(e))
     except ValueError as e: raise HTTPException(404,str(e))
     return {'mode':'workflow','intent':intent,**create_task(ctx,intent,{'message':body.message,'order_id':oid,'role':ctx.role})}
@@ -164,21 +182,46 @@ def create_ticket_endpoint(
     response.status_code = 201 if created else 200
     return {"created": created, "ticket": ticket}
 @router.get('/refunds')
-def refunds(): return fetch_all('SELECT * FROM refund_requests ORDER BY created_at DESC')
+def refunds(ctx: SecurityContext=Depends(get_security_context)):
+    if ctx.role == 'customer':
+        return fetch_all('SELECT * FROM refund_requests WHERE tenant_id=? AND user_id=? ORDER BY created_at DESC',
+                         (ctx.tenant_id,ctx.user_id))
+    if ctx.role not in {'agent','admin'}: raise HTTPException(403,'REFUND_ROLE_NOT_ALLOWED')
+    return fetch_all('SELECT * FROM refund_requests WHERE tenant_id=? ORDER BY created_at DESC',(ctx.tenant_id,))
+
+
 @router.get('/approvals')
-def approvals(): return fetch_all('SELECT * FROM approval_records ORDER BY created_at DESC,sequence_no')
+def approvals(ctx: SecurityContext=Depends(get_security_context)):
+    if ctx.role not in {'agent','admin'}: raise HTTPException(403,'STAFF_ROLE_REQUIRED')
+    return fetch_all("""SELECT a.* FROM approval_records a JOIN tasks t ON t.id=a.task_id
+                        WHERE t.tenant_id=? ORDER BY a.created_at DESC,a.sequence_no""",(ctx.tenant_id,))
+
+
 @router.post('/approvals/{approval_id}/decision')
-def approve(approval_id,body:ApprovalDecision):
+def approve(approval_id,body:ApprovalDecision,ctx: SecurityContext=Depends(get_security_context)):
+    if ctx.role not in {'agent','admin'}: raise HTTPException(403,'STAFF_ROLE_REQUIRED')
     if body.status not in {'approved','rejected'}: raise HTTPException(400,'status must approved/rejected')
-    a=fetch_one('SELECT * FROM approval_records WHERE id=?',(approval_id,))
-    if not a: raise HTTPException(404,'approval not found')
-    prior=fetch_one("SELECT * FROM approval_records WHERE task_id=? AND sequence_no<? AND status='pending' ORDER BY sequence_no LIMIT 1",(a['task_id'],a['sequence_no']))
-    if prior: raise HTTPException(409,f"请先完成前置审批：{prior['approver_role']}")
-    execute('UPDATE approval_records SET status=?,approver_user_id=?,comment=?,updated_at=CURRENT_TIMESTAMP WHERE id=?',(body.status,body.approver_user_id,body.comment,approval_id))
-    if body.status=='rejected': execute("UPDATE approval_records SET status='cancelled' WHERE task_id=? AND status='pending' AND id<>?",(a['task_id'],approval_id))
-    allrows=fetch_all('SELECT * FROM approval_records WHERE task_id=?',(a['task_id'],))
-    if any(r['status']=='rejected' for r in allrows) or not any(r['status']=='pending' for r in allrows): execute("UPDATE tasks SET status='resume_pending',current_step='approval_resume',updated_at=CURRENT_TIMESTAMP WHERE id=?",(a['task_id'],))
-    return {'approval':fetch_one('SELECT * FROM approval_records WHERE id=?',(approval_id,)),'all':allrows}
+    with connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        a=conn.execute("""SELECT a.*,t.status AS task_status FROM approval_records a
+                          JOIN tasks t ON t.id=a.task_id WHERE a.id=? AND t.tenant_id=?""",
+                       (approval_id,ctx.tenant_id)).fetchone()
+        if not a: raise HTTPException(404,'approval not found')
+        if a['status']!='pending' or a['task_status']!='waiting_approval':
+            raise HTTPException(409,'APPROVAL_NOT_PENDING')
+        prior=conn.execute("SELECT * FROM approval_records WHERE task_id=? AND sequence_no<? AND status!='approved' ORDER BY sequence_no LIMIT 1",
+                           (a['task_id'],a['sequence_no'])).fetchone()
+        if prior: raise HTTPException(409,f"请先完成前置审批：{prior['approver_role']}")
+        conn.execute('UPDATE approval_records SET status=?,approver_user_id=?,comment=?,updated_at=CURRENT_TIMESTAMP WHERE id=?',
+                     (body.status,ctx.user_id,body.comment,approval_id))
+        if body.status=='rejected':
+            conn.execute("UPDATE approval_records SET status='cancelled' WHERE task_id=? AND status='pending'",(a['task_id'],))
+        allrows=[dict(r) for r in conn.execute('SELECT * FROM approval_records WHERE task_id=? ORDER BY sequence_no',(a['task_id'],))]
+        if any(r['status']=='rejected' for r in allrows) or all(r['status']=='approved' for r in allrows):
+            conn.execute("UPDATE tasks SET status='resume_pending',current_step='approval_resume',updated_at=CURRENT_TIMESTAMP WHERE id=?",(a['task_id'],))
+        return {'approval':next(r for r in allrows if r['id']==approval_id),'all':allrows}
+
+
 @router.get('/knowledge')
 def knowledge():
     rows=fetch_all('SELECT * FROM knowledge ORDER BY category,effective_from DESC')

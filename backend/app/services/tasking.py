@@ -1,6 +1,6 @@
 import time
 from uuid import uuid4
-from app.db.database import execute,fetch_one,fetch_all,dumps,loads
+from app.db.database import execute,fetch_one,fetch_all,dumps,loads,connect
 
 def new_id(prefix): return f'{prefix}_{uuid4().hex[:16]}'
 def create_task(ctx,intent,payload):
@@ -16,9 +16,13 @@ def update_task(tid,status=None,current_step=None,result=None,error=None):
     if not r:return
     execute('UPDATE tasks SET status=?,current_step=?,result_json=?,error=?,updated_at=CURRENT_TIMESTAMP WHERE id=?',(status or r['status'],current_step or r['current_step'],dumps(result) if result is not None else r['result_json'],error,tid))
 def claim_next_task():
-    r=fetch_one("SELECT id FROM tasks WHERE status IN ('pending','resume_pending') ORDER BY created_at LIMIT 1")
-    if not r:return None
-    execute("UPDATE tasks SET status='running',updated_at=CURRENT_TIMESTAMP WHERE id=?",(r['id'],)); return get_task(r['id'])
+    with connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        r=conn.execute("SELECT id FROM tasks WHERE status IN ('pending','resume_pending') ORDER BY created_at,id LIMIT 1").fetchone()
+        if not r:return None
+        conn.execute("UPDATE tasks SET status='running',updated_at=CURRENT_TIMESTAMP WHERE id=?",(r['id'],))
+        task_id=r['id']
+    return get_task(task_id)
 def emit_event(tid,event_type,payload): execute('INSERT INTO task_events(task_id,event_type,payload_json) VALUES(?,?,?)',(tid,event_type,dumps(payload)))
 def list_events(tid,after=0):
     rows=fetch_all('SELECT * FROM task_events WHERE task_id=? AND id>? ORDER BY id',(tid,after))

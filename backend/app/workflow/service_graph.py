@@ -1,16 +1,16 @@
 from typing import TypedDict
 from app.core.config import settings
 from app.core.security import SecurityContext
-from app.db.database import execute,fetch_all,fetch_one,dumps,loads
+from app.db.database import execute,fetch_all,fetch_one,dumps,loads,connect
 from app.llm.deepseek import client
 from app.rag.hybrid import retrieve
-from app.services.rules import refund_eligibility,refund_risk,approval_chain
-from app.services.tools import get_customer,get_order,get_logistics,get_refunds,create_ticket,submit_refund
+from app.services.refund_service import assess_refund, submit_checked_refund
+from app.services.tools import get_customer,get_order,get_logistics,get_refunds,create_ticket
 from app.services.tasking import emit_event,trace_step,update_task,new_id
 
 class ServiceState(TypedDict,total=False):
     task_id:str; trace_id:str; tenant_id:str; user_id:str; role:str; intent:str; message:str; order_id:str
-    customer:dict; order:dict; logistics:dict; knowledge:list[dict]; refunds:list[dict]; eligibility:dict; risk:dict; approval_chain:list[str]; ticket:dict; refund:dict; answer:str
+    customer:dict; order:dict; logistics:dict; knowledge:list[dict]; refunds:list[dict]; assessment:dict; eligibility:dict; risk:dict; approval_chain:list[str]; ticket:dict; refund:dict; answer:str
 
 def ctx(s): return SecurityContext(s['user_id'],s['tenant_id'],s.get('role','customer'))
 def _node_customer(s): return {'customer':get_customer(ctx(s))}
@@ -20,9 +20,12 @@ def _node_knowledge(s):
     category='logistics' if s['intent']=='complaint' else 'refund'
     return {'knowledge':retrieve(s['message'],category=category,product_type=s.get('order',{}).get('product_type'),top_n=4)}
 def _node_refunds(s): return {'refunds':get_refunds(s['order_id'],ctx(s))}
-def _node_eligibility(s): return {'eligibility':refund_eligibility(s['order'],s.get('refunds',[]))}
+def _node_eligibility(s):
+    a=assess_refund(s['order_id'],ctx(s))
+    return {'assessment':a,'eligibility':a['eligibility']}
 def _node_risk(s):
-    r=refund_risk(s['order'],s['customer'],s['eligibility']); return {'risk':r,'approval_chain':approval_chain(r)}
+    a=s['assessment']
+    return {'risk':a['risk'],'approval_chain':a['approval_chain']}
 def _node_ticket(s):
     if s['intent']=='complaint':
         t=create_ticket(ctx(s),s.get('order_id'),'complaint',s['message'],complaint=True,stale_hours=int(s.get('logistics',{}).get('last_update_hours') or 0))
@@ -56,71 +59,135 @@ def _fallback(state):
         s.update(run_node('retrieve_policy',s)); s.update(run_node('create_ticket',s)); s.update(run_node('answer',s)); return s
     for n in ['retrieve_policy','load_refunds','check_eligibility','risk_check']:
         s.update(run_node(n,s))
-    if s['eligibility']['reason']=='DUPLICATE_REFUND_REQUEST':
-        s.update(run_node('create_ticket',s)); s.update(run_node('answer',s)); return s
-    if s['risk']['risk_level']=='high':
-        s.update(run_node('answer',s)); return s
-    if s['eligibility']['eligible']:
-        s['refund']=submit_refund(ctx(s),s['order'],'agent_refund')
-    else:
-        s['ticket']=create_ticket(ctx(s),s['order_id'],'refund_review',s['message'])
-    s.update(run_node('answer',s)); return s
+    return s
+
 
 def _build_graph():
     try:
-        from langgraph.graph import StateGraph,END
-    except Exception:return None
-    g=StateGraph(ServiceState)
+        from langgraph.graph import StateGraph, END
+    except ImportError:
+        return None
+    g = StateGraph(ServiceState)
     for name in NODES:
         def make(n):
-            return lambda s: run_node(n,s)
-        g.add_node(name,make(name))
-    def decision_after_order(s): return 'complaint' if s['intent']=='complaint' else 'refund'
-    def after_eligibility(s):
-        if s['eligibility']['reason']=='DUPLICATE_REFUND_REQUEST': return 'duplicate'
-        return 'risk'
-    def after_risk(s): return 'human' if s['risk']['risk_level']=='high' else 'finish'
-    g.set_entry_point('load_customer'); g.add_edge('load_customer','load_order')
-    g.add_conditional_edges('load_order',decision_after_order,{'complaint':'retrieve_policy','refund':'retrieve_policy'})
-    g.add_conditional_edges('retrieve_policy',lambda s:'complaint' if s['intent']=='complaint' else 'refund',{'complaint':'create_ticket','refund':'load_refunds'})
-    g.add_edge('load_refunds','check_eligibility'); g.add_conditional_edges('check_eligibility',after_eligibility,{'duplicate':'create_ticket','risk':'risk_check'})
-    # Real side effects and human approval are finalized outside the graph to preserve idempotency and durable approval state.
-    g.add_edge('risk_check','answer'); g.add_edge('create_ticket','answer'); g.add_edge('answer',END)
+            return lambda s: run_node(n, s)
+        g.add_node(name, make(name))
+    g.set_entry_point('load_customer')
+    g.add_edge('load_customer', 'load_order')
+    g.add_conditional_edges('load_order',
+        lambda s: 'logistics' if s['intent']=='complaint' and s['order'].get('tracking_no') else 'policy',
+        {'logistics':'load_logistics','policy':'retrieve_policy'})
+    g.add_edge('load_logistics','retrieve_policy')
+    g.add_conditional_edges('retrieve_policy',
+        lambda s:'complaint' if s['intent']=='complaint' else 'refund',
+        {'complaint':'create_ticket','refund':'load_refunds'})
+    g.add_edge('load_refunds','check_eligibility')
+    g.add_edge('check_eligibility','risk_check')
+    g.add_edge('risk_check',END)
+    g.add_edge('create_ticket','answer')
+    g.add_edge('answer',END)
     return g.compile()
-GRAPH=_build_graph()
 
-def ensure_approvals(task_id,order_id,chain):
-    old=fetch_one('SELECT COUNT(*) c FROM approval_records WHERE task_id=?',(task_id,))
-    if old and old['c']:return
-    for i,r in enumerate(chain,1): execute('INSERT INTO approval_records(id,task_id,order_id,approver_role,sequence_no,status) VALUES(?,?,?,?,?,?)',(new_id('approval'),task_id,order_id,r,i,'pending'))
+
+GRAPH = _build_graph()
+
+
+def _complete(task, payload, step='done'):
+    update_task(task['id'], status='completed', current_step=step, result=payload)
+    emit_event(task['id'], 'task_completed', payload)
+    execute('INSERT INTO audit_logs(trace_id,actor_id,action,detail_json) VALUES(?,?,?,?)',
+            (task['trace_id'],task['user_id'],'service_workflow_completed',dumps(payload)))
+    return payload
+
+
+def _waiting(task, assessment):
+    chain = assessment['approval_chain']
+    payload = {**assessment, 'assessment': assessment, 'status': 'waiting_approval',
+               'answer': '退款资格已通过，但风险规则要求人工审批。全部审批通过后将重新检查资格和风险。'}
+    with connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        existing = conn.execute("SELECT COUNT(*) FROM approval_records WHERE task_id=?", (task['id'],)).fetchone()[0]
+        if existing:
+            raise RuntimeError("APPROVALS_ALREADY_EXIST")
+        for i, role in enumerate(chain, 1):
+            conn.execute('INSERT INTO approval_records(id,task_id,order_id,approver_role,sequence_no,status) VALUES(?,?,?,?,?,?)',
+                         (new_id('approval'),task['id'],assessment['order_id'],role,i,'pending'))
+        conn.execute("UPDATE tasks SET status='waiting_approval',current_step='human_review',result_json=?,updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                     (dumps(payload),task['id']))
+    emit_event(task['id'], 'human_review_required', payload)
+    return payload
+
+
+def _review_ticket(task, c, assessment, why=None):
+    duplicate = assessment['decision'] == 'duplicate_blocked'
+    category = 'refund_duplicate' if duplicate else 'refund_review'
+    reason = why or assessment['eligibility']['message']
+    ticket = create_ticket(c, assessment['order_id'], category,
+                           f"订单 {assessment['order_id']}：{reason}")
+    payload = {**assessment, 'assessment':assessment, 'status':'completed',
+               'outcome':'duplicate_blocked' if duplicate else 'manual_review',
+               'ticket':ticket, 'refund':None,
+               'answer': f"{reason} 已创建或复用人工处理工单 {ticket['id']}；本次不执行退款。"}
+    return _complete(task,payload)
+
+
+def _submitted(task, assessment, refund, approved=False):
+    payload = {**assessment, 'assessment': assessment, 'status':'completed',
+               'outcome':'refund_submitted','refund':refund,'ticket':None,
+               'answer': f"{'人工审批已通过，' if approved else ''}模拟退款申请已提交，金额 {refund['amount']:.2f} 元，退款单号 {refund['external_refund_id']}。"}
+    return _complete(task,payload,'refund_submitted')
+
 
 def process_task(task):
-    p=task['payload']; state:ServiceState={'task_id':task['id'],'trace_id':task['trace_id'],'tenant_id':task['tenant_id'],'user_id':task['user_id'],'role':p.get('role','customer'),'intent':task['intent'],'message':p['message'],'order_id':p.get('order_id')}
-    update_task(task['id'],status='running',current_step='workflow'); emit_event(task['id'],'workflow_start',{'intent':task['intent']})
+    p=task['payload']
+    state:ServiceState={'task_id':task['id'],'trace_id':task['trace_id'],'tenant_id':task['tenant_id'],
+        'user_id':task['user_id'],'role':p.get('role','customer'),'intent':task['intent'],
+        'message':p['message'],'order_id':p.get('order_id')}
+    if task['intent']=='refund' and state['role']!='customer':
+        raise PermissionError("CUSTOMER_ROLE_REQUIRED")
+    update_task(task['id'],status='running',current_step='workflow')
+    emit_event(task['id'],'workflow_start',{'intent':task['intent']})
     result=GRAPH.invoke(state) if GRAPH is not None else _fallback(state)
-    # LangGraph path deliberately postpones side effects until here.
-    if GRAPH is not None and task['intent']=='refund':
-        if result.get('eligibility',{}).get('reason')=='DUPLICATE_REFUND_REQUEST':
-            if not result.get('ticket'): result['ticket']=create_ticket(ctx(result),result['order_id'],'refund_duplicate',result['message'])
-        elif result.get('risk',{}).get('risk_level')!='high':
-            if result.get('eligibility',{}).get('eligible'): result['refund']=submit_refund(ctx(result),result['order'],'agent_refund')
-            else: result['ticket']=create_ticket(ctx(result),result['order_id'],'refund_review',result['message'])
-        result.update(_node_answer(result))
-    if task['intent']=='refund' and result.get('risk',{}).get('risk_level')=='high' and result.get('eligibility',{}).get('reason')!='DUPLICATE_REFUND_REQUEST':
-        chain=result.get('approval_chain') or ['refund_specialist','service_manager']; ensure_approvals(task['id'],result['order_id'],chain)
-        payload={'status':'waiting_approval','risk':result['risk'],'approval_chain':chain,'eligibility':result['eligibility'],'answer':'该退款金额较高，已进入人工审核，审核通过后系统会继续原退款流程。'}
-        update_task(task['id'],status='waiting_approval',current_step='human_review',result=payload); emit_event(task['id'],'human_review_required',payload); return payload
-    payload={'status':'completed','answer':result.get('answer'),'ticket':result.get('ticket'),'refund':result.get('refund'),'risk':result.get('risk'),'eligibility':result.get('eligibility')}
-    update_task(task['id'],status='completed',current_step='done',result=payload); emit_event(task['id'],'task_completed',payload)
-    execute('INSERT INTO audit_logs(trace_id,actor_id,action,detail_json) VALUES(?,?,?,?)',(task['trace_id'],task['user_id'],'service_workflow_completed',dumps(payload)))
-    return payload
+    if task['intent']!='refund':
+        return _complete(task,{'status':'completed','answer':result.get('answer'),
+                               'ticket':result.get('ticket'),'refund':None,
+                               'risk':None,'eligibility':None})
+    # Both execution engines converge here. Only one shared path writes refunds.
+    c=ctx(result)
+    assessment=result['assessment']
+    if assessment['decision']=='auto_refund':
+        assessment, refund=submit_checked_refund(c,result['order_id'],'agent_refund')
+        if refund:
+            return _submitted(task,assessment,refund)
+    if assessment['decision']=='human_approval':
+        return _waiting(task,assessment)
+    return _review_ticket(task,c,assessment)
+
 
 def resume_after_approval(task):
     rows=fetch_all('SELECT * FROM approval_records WHERE task_id=? ORDER BY sequence_no',(task['id'],))
+    prior=task.get('result',{}).get('assessment')
     if any(r['status']=='rejected' for r in rows):
-        payload={'status':'rejected','answer':'人工审核未通过，本次退款不会执行。'}; update_task(task['id'],status='completed',current_step='rejected',result=payload); emit_event(task['id'],'task_completed',payload); return payload
+        payload={'status':'rejected','outcome':'approval_rejected','answer':'人工审核未通过，本次退款不会执行。','refund':None}
+        if prior:
+            payload.update({'assessment':prior,'eligibility':prior['eligibility'],'risk':prior['risk']})
+        return _complete(task,payload,'rejected')
     if any(r['status']=='pending' for r in rows):
-        update_task(task['id'],status='waiting_approval',current_step='human_review'); return {'status':'waiting_approval'}
-    p=task['payload']; c=SecurityContext(task['user_id'],task['tenant_id'],p.get('role','customer')); order=get_order(p['order_id'],c); refund=submit_refund(c,order,'approved_high_value_refund')
-    payload={'status':'completed','answer':f"人工审核已通过，退款 {float(refund['amount']):.2f} 元已提交，退款单号 {refund['external_refund_id']}。",'refund':refund}
-    update_task(task['id'],status='completed',current_step='refund_submitted',result=payload); emit_event(task['id'],'task_completed',payload); return payload
+        update_task(task['id'],status='waiting_approval',current_step='human_review')
+        return {'status':'waiting_approval'}
+    p=task['payload']
+    c=SecurityContext(task['user_id'],task['tenant_id'],p.get('role','customer'))
+    if c.role!='customer':
+        raise PermissionError("CUSTOMER_ROLE_REQUIRED")
+    # Legacy approvals do not contain an amount-bound assessment; do not
+    # treat them as authorization for a changed order.
+    if not rows or any(r['status']!='approved' or r['order_id']!=p['order_id'] for r in rows) or not prior:
+        current=assess_refund(p['order_id'],c)
+        return _review_ticket(task,c,current,'审批记录不完整或属于旧版本，需要重新人工核实。')
+    assessment, refund=submit_checked_refund(
+        c,p['order_id'],'approved_refund',approved_assessment=prior,
+        approved_roles=[r['approver_role'] for r in rows],
+    )
+    if refund:
+        return _submitted(task,assessment,refund,approved=True)
+    return _review_ticket(task,c,assessment,'审批后订单资格、金额或风险已变化，需要重新人工核实。')
