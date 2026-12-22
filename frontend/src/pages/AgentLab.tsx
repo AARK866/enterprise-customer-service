@@ -3,6 +3,7 @@ import { Alert, Button, Card, Col, Input, Row, Select, Space, Tag, Timeline, Typ
 import { api, headers } from '../api/client';
 import LogisticsResult from '../components/LogisticsResult';
 import RefundAssessment, { type Assessment } from '../components/RefundAssessment';
+import ComplaintAssessment, { type Complaint } from '../components/ComplaintAssessment';
 
 export default function AgentLab() {
   const [cases, setCases] = useState<any[]>([]);
@@ -11,6 +12,7 @@ export default function AgentLab() {
   const [text, setText] = useState('订单 O10001 物流两天没更新，到底怎么回事？');
   const [result, setResult] = useState<any>();
   const [preview, setPreview] = useState<Assessment>();
+  const [complaintPreview, setComplaintPreview] = useState<Complaint>();
   const [events, setEvents] = useState<any[]>([]);
   const [busy, setBusy] = useState(false);
   const es = useRef<EventSource | null>(null);
@@ -32,6 +34,7 @@ export default function AgentLab() {
     request.current++;
     setResult(undefined);
     setPreview(undefined);
+    setComplaintPreview(undefined);
     setEvents([]);
     setBusy(false);
   }
@@ -62,6 +65,20 @@ export default function AgentLab() {
     } catch (e: any) {
       if (request.current === generation) toast.error(e?.response?.data?.detail || '预检失败');
     } finally { if (request.current === generation) setBusy(false); }
+  }
+
+  async function checkComplaint() {
+    const orderId = text.toUpperCase().match(/(?<![A-Z0-9])O\d{5}(?![A-Z0-9])/)?.[0];
+    if (!orderId) { toast.warning('请输入订单号，例如 O10005'); return; }
+    reset();
+    const generation = request.current;
+    setBusy(true);
+    try {
+      const r = await api.post(`/orders/${orderId}/complaint-assessment`, { message: text }, { headers: headers(user) });
+      if (request.current === generation) setComplaintPreview(r.data);
+    } catch(e:any) {
+      if(request.current === generation) toast.error(e?.response?.data?.detail || '投诉预检失败');
+    } finally { if(request.current === generation) setBusy(false); }
   }
 
   async function run() {
@@ -116,6 +133,7 @@ export default function AgentLab() {
               options={['U1001','U1002','U1003','U1004','U1005'].map(x => ({ value: x, label: x }))}/>
             <Input.TextArea rows={7} value={text} onChange={e => { newRequest(); setText(e.target.value); }}/>
             <Button block disabled={busy} onClick={checkRefund}>退款资格预检（只读）</Button>
+            <Button block disabled={busy} onClick={checkComplaint}>投诉风险预检（只读）</Button>
             <Button type="primary" block disabled={busy} onClick={run}>运行客服请求</Button>
             <Button block disabled={busy} onClick={newRequest}>开启新请求</Button>
             <Typography.Text type="secondary">退款请求原样重试复用同一任务；开启新请求才生成新的请求 Key。</Typography.Text>
@@ -124,8 +142,12 @@ export default function AgentLab() {
         {preview && <Card title="退款预检" style={{ marginTop: 16 }}>
           <RefundAssessment assessment={preview} preview />
         </Card>}
+        {complaintPreview && <Card title="投诉预检" style={{marginTop:16}}>
+          <ComplaintAssessment assessment={complaintPreview} preview/>
+        </Card>}
         {result && <Card title="结果" style={{ marginTop: 16 }}>
           {result.intent === 'logistics_query' && result.assessment && <LogisticsResult result={result}/>}
+          {taskResult?.complaint_assessment && <ComplaintAssessment assessment={taskResult.complaint_assessment} action={taskResult.complaint_action} ticket={taskResult.ticket} answer={taskResult.answer}/>}
           {taskResult?.assessment && <RefundAssessment assessment={taskResult.assessment} outcome={taskResult.outcome} answer={taskResult.answer}/>}
           {result.task?.status === 'failed' && <Alert type="error" message="任务失败" description={result.task.error}/>}
           {result.idempotent_reuse && <Alert type="info" showIcon message="幂等复用：未创建新任务" style={{ marginBottom: 12 }}/>}

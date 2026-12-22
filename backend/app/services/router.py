@@ -1,6 +1,7 @@
 import re
 from app.core.config import settings
 from app.llm.deepseek import client
+from app.services.complaint_service import complaint_signals
 
 def extract_order_id(text):
     m = re.search(r'(?<![A-Z0-9])O\d{5}(?![A-Z0-9])', text.upper())
@@ -8,8 +9,12 @@ def extract_order_id(text):
 
 def route_intent(text: str) -> dict:
     t=text.lower(); order_id=extract_order_id(text)
-    if any(x in t for x in ['退款','退掉','退钱']) or ('退' in t and '款' in t): intent='refund'
-    elif any(x in t for x in ['投诉','坏第三次','太差','垃圾']): intent='complaint'
+    complaint=complaint_signals(t)
+    # Explicit complaint or safety report takes precedence over refund words.
+    # Ambiguous wording by itself never authorizes an additional refund.
+    if complaint['explicit'] or complaint['safety_report']: intent='complaint'
+    elif any(x in t for x in ['退款','退掉','退钱']) or ('退' in t and '款' in t): intent='refund'
+    elif complaint['strong']: intent='complaint'
     elif any(x in t for x in ['物流','快递','到哪','没更新','没动']): intent='logistics_query'
     elif order_id and any(x in t for x in ['订单','状态','查一下']): intent='order_query'
     elif any(x in t for x in ['发票','保修','售后政策','怎么开']): intent='faq'

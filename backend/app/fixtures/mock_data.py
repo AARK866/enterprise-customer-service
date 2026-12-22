@@ -26,6 +26,9 @@ MOCK_CASES=[
  {'case_key':'low_refund','title':'399元未发货低风险退款','user_id':'U1002','message':'订单 O10002 还没发货，我不想要了，帮我退款。'},
  {'case_key':'high_refund','title':'12999元高额退款人工审核','user_id':'U1003','message':'订单 O10003 还没发货，12999元帮我直接退掉。'},
  {'case_key':'duplicate_refund','title':'重复退款申请拦截','user_id':'U1004','message':'订单 O10004 再帮我退一次款。'},
+ {'case_key':'normal_complaint','title':'普通投诉（无额外风险）','user_id':'U1002','message':'订单 O10002 我要投诉，请协助处理。'},
+ {'case_key':'strong_complaint','title':'强投诉（升级原工单）','user_id':'U1002','message':'订单 O10002 服务太差，再不解决我要投诉！'},
+ {'case_key':'safety_complaint','title':'商品安全隐患投诉（人工优先）','user_id':'U1005','message':'订单 O10005 商品有冒烟情况，我要投诉。'},
  {'case_key':'vip_complaint','title':'VIP重复售后强投诉','user_id':'U1005','message':'订单 O10005 的东西坏第三次了，再不给我解决我要投诉！'},
  {'case_key':'faq_invoice','title':'普通FAQ','user_id':'U1001','message':'电子发票怎么开？'},
 ]

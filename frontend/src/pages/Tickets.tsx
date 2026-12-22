@@ -63,6 +63,11 @@ export default function Tickets() {
   const [user, setUser] = useState('U1001');
   const [role, setRole] = useState<'customer' | 'agent'>('customer');
   const [changing, setChanging] = useState(false);
+  const [escalationPriority, setEscalationPriority] = useState<string>();
+  const [escalationReason, setEscalationReason] = useState('');
+  const [escalating, setEscalating] = useState(false);
+  const manualEscalation = role === 'agent' && detail?.category === 'complaint'
+    && ['open','in_progress'].includes(detail.status) && ['P1','P2','P3'].includes(detail.priority);
   const listRequest = useRef(0);
   const detailRequest = useRef(0);
   const requestHeaders = role === 'agent' ? headers('agent-demo', 'agent') : headers(user);
@@ -71,6 +76,8 @@ export default function Tickets() {
     setDetailVisible(false);
     setDetail(null);
     setDetailLoading(false);
+    setEscalationPriority(undefined);
+    setEscalationReason('');
   };
   const [statusFilter, setStatusFilter] = useState<string | undefined>();
   const [priorityFilter, setPriorityFilter] = useState<string | undefined>();
@@ -140,7 +147,7 @@ export default function Tickets() {
   };
 
   const advanceStatus = async () => {
-    if (!detail || role !== 'agent' || !nextStatus[detail.status] || changing) return;
+    if (!detail || role !== 'agent' || !nextStatus[detail.status] || changing || escalating) return;
     setChanging(true);
     try {
       const result = await api.patch(`/tickets/${encodeURIComponent(detail.id)}/status`, {
@@ -163,6 +170,24 @@ export default function Tickets() {
     }
   };
 
+  const applyEscalation = async () => {
+    if (!detail || !escalationPriority || !escalationReason.trim() || !manualEscalation || changing || escalating) return;
+    setEscalating(true);
+    try {
+      const result = await api.patch(`/tickets/${encodeURIComponent(detail.id)}/priority`, {
+        expected_priority: detail.priority, priority: escalationPriority, reason: escalationReason.trim(),
+      }, { headers: requestHeaders });
+      setDetail(result.data.ticket);
+      setEscalationPriority(undefined);
+      setEscalationReason('');
+      toast.success(result.data.changed ? '投诉工单已升级' : '工单已处于目标优先级');
+      await load();
+    } catch(e:any) {
+      toast.error(e?.response?.data?.detail || '升级失败');
+      if(e?.response?.status===409) { await openDetail(detail); await load(); }
+    } finally { setEscalating(false); }
+  };
+
   return (
     <>
       <Space style={{ width: '100%', justifyContent: 'space-between', marginBottom: 16 }} wrap>
@@ -172,7 +197,7 @@ export default function Tickets() {
           <Select
             value={role}
             onChange={(value: 'customer' | 'agent') => { switchIdentity(); setRole(value); }}
-            disabled={visible || detailVisible || submitting || changing}
+            disabled={visible || detailVisible || submitting || changing || escalating}
             options={[{ value: 'customer', label: '客户' }, { value: 'agent', label: '客服' }]}
             style={{ width: 100 }}
           />
@@ -180,7 +205,7 @@ export default function Tickets() {
           <Select
             value={user}
             onChange={(value) => { switchIdentity(); setUser(value); }}
-            disabled={visible || detailVisible || submitting || changing}
+            disabled={visible || detailVisible || submitting || changing || escalating}
             style={{ width: 120 }}
             options={['U1001', 'U1002', 'U1003', 'U1004', 'U1005'].map((value) => ({ value, label: value }))}
           />
@@ -273,12 +298,12 @@ export default function Tickets() {
       <Modal
         title="工单详情"
         open={detailVisible}
-        onCancel={() => { if (!changing) clearDetail(); }}
+        onCancel={() => { if (!changing && !escalating) clearDetail(); }}
         footer={
           <Space>
-            <Button disabled={changing} onClick={clearDetail}>关闭</Button>
+            <Button disabled={changing || escalating} onClick={clearDetail}>关闭</Button>
             {role === 'agent' && detail && nextStatus[detail.status] && (
-              <Button type="primary" disabled={detailLoading} loading={changing} onClick={() => void advanceStatus()}>
+              <Button type="primary" disabled={detailLoading || escalating} loading={changing} onClick={() => void advanceStatus()}>
                 {actionLabel[detail.status]}
               </Button>
             )}
@@ -300,6 +325,16 @@ export default function Tickets() {
             <Descriptions.Item label="问题描述">{detail.description}</Descriptions.Item>
           </Descriptions>
         ) : null}
+        {manualEscalation && detail && <Space direction="vertical" style={{width:'100%',marginTop:16}}>
+          <Typography.Text strong>投诉优先级升级（仅客服）</Typography.Text>
+          <Select placeholder="选择更高优先级" style={{width:'100%'}} value={escalationPriority}
+            onChange={setEscalationPriority} disabled={changing||escalating}
+            options={['P0','P1','P2','P3'].slice(0,Number(detail.priority.slice(1))).map(value=>({value,label:value}))}/>
+          <Input.TextArea value={escalationReason} onChange={e=>setEscalationReason(e.target.value)}
+            placeholder="填写升级原因" maxLength={500} rows={2} disabled={changing||escalating}/>
+          <Button type="primary" danger onClick={applyEscalation} loading={escalating}
+            disabled={changing||!escalationPriority||!escalationReason.trim()}>确认升级</Button>
+        </Space>}
       </Modal>
     </>
   );

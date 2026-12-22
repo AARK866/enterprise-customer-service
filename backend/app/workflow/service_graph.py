@@ -5,12 +5,14 @@ from app.db.database import execute,fetch_all,fetch_one,dumps,loads,connect
 from app.llm.deepseek import client
 from app.rag.hybrid import retrieve
 from app.services.refund_service import assess_refund, submit_checked_refund
+from app.services.complaint_service import assess_complaint, create_or_escalate_complaint
 from app.services.tools import get_customer,get_order,get_logistics,get_refunds,create_ticket
 from app.services.tasking import emit_event,trace_step,update_task,new_id
 
 class ServiceState(TypedDict,total=False):
     task_id:str; trace_id:str; tenant_id:str; user_id:str; role:str; intent:str; message:str; order_id:str
     customer:dict; order:dict; logistics:dict; knowledge:list[dict]; refunds:list[dict]; assessment:dict; eligibility:dict; risk:dict; approval_chain:list[str]; ticket:dict; refund:dict; answer:str
+    complaint_assessment:dict; complaint_action:str
 
 def ctx(s): return SecurityContext(s['user_id'],s['tenant_id'],s.get('role','customer'))
 def _node_customer(s): return {'customer':get_customer(ctx(s))}
@@ -26,13 +28,19 @@ def _node_eligibility(s):
 def _node_risk(s):
     a=s['assessment']
     return {'risk':a['risk'],'approval_chain':a['approval_chain']}
+def _node_complaint_risk(s):
+    return {'complaint_assessment': assess_complaint(ctx(s),s['order_id'],s['message'])}
 def _node_ticket(s):
     if s['intent']=='complaint':
-        t=create_ticket(ctx(s),s.get('order_id'),'complaint',s['message'],complaint=True,stale_hours=int(s.get('logistics',{}).get('last_update_hours') or 0))
-    else:
-        t=create_ticket(ctx(s),s.get('order_id'),'refund_duplicate',s['message'])
-    return {'ticket':t}
+        result=create_or_escalate_complaint(ctx(s),s['order_id'],s['message'],trace_id=s['trace_id'])
+        return {'ticket':result['ticket'],'complaint_assessment':result['assessment'],
+                'complaint_action':result['action']}
+    return {'ticket':create_ticket(ctx(s),s.get('order_id'),'refund_duplicate',s['message'])}
 def _node_answer(s):
+    if s.get('complaint_action'):
+        action={'created':'已创建','escalated':'已升级原有','reused':'已复用原有'}[s['complaint_action']]
+        t=s['ticket']
+        return {'answer':f"{action}投诉工单 {t['id']}，当前优先级 {t['priority']}，处理组 {t['assigned_group']}，SLA 截止时间 {t['sla_due_at']}。投诉工单已登记，不代表问题已解决或退款成功。"}
     if s.get('ticket'):
         base=f"已为你创建工单 {s['ticket']['id']}，优先级 {s['ticket']['priority']}，已分派到 {s['ticket']['assigned_group']}。"
     elif s.get('refund'):
@@ -45,7 +53,7 @@ def _node_answer(s):
     evidence={'message':s['message'],'order':s.get('order'),'logistics':s.get('logistics'),'eligibility':s.get('eligibility'),'risk':s.get('risk'),'ticket':s.get('ticket'),'refund':s.get('refund'),'knowledge':[{'title':x['title'],'content':x['content']} for x in s.get('knowledge',[])]}
     return {'answer':client.chat_text('你是企业客服助手。只能解释系统已经完成的业务结果，不得改变退款结果、风险等级或工单优先级。',f'请用简洁自然的中文回复用户：{dumps(evidence)}')}
 
-NODES={'load_customer':_node_customer,'load_order':_node_order,'load_logistics':_node_logistics,'retrieve_policy':_node_knowledge,'load_refunds':_node_refunds,'check_eligibility':_node_eligibility,'risk_check':_node_risk,'create_ticket':_node_ticket,'answer':_node_answer}
+NODES={'load_customer':_node_customer,'load_order':_node_order,'load_logistics':_node_logistics,'retrieve_policy':_node_knowledge,'load_refunds':_node_refunds,'check_eligibility':_node_eligibility,'risk_check':_node_risk,'complaint_risk':_node_complaint_risk,'create_ticket':_node_ticket,'answer':_node_answer}
 def run_node(name,s):
     emit_event(s['task_id'],'node_start',{'node':name})
     out=trace_step(s['trace_id'],name,{'intent':s['intent'],'order_id':s.get('order_id')},lambda:NODES[name](s)); emit_event(s['task_id'],'node_completed',{'node':name,'output':out}); return out
@@ -56,7 +64,7 @@ def _fallback(state):
         s.update(run_node(n,s))
     if s['intent']=='complaint':
         if s['order'].get('tracking_no'): s.update(run_node('load_logistics',s))
-        s.update(run_node('retrieve_policy',s)); s.update(run_node('create_ticket',s)); s.update(run_node('answer',s)); return s
+        s.update(run_node('retrieve_policy',s)); s.update(run_node('complaint_risk',s)); s.update(run_node('create_ticket',s)); s.update(run_node('answer',s)); return s
     for n in ['retrieve_policy','load_refunds','check_eligibility','risk_check']:
         s.update(run_node(n,s))
     return s
@@ -80,10 +88,11 @@ def _build_graph():
     g.add_edge('load_logistics','retrieve_policy')
     g.add_conditional_edges('retrieve_policy',
         lambda s:'complaint' if s['intent']=='complaint' else 'refund',
-        {'complaint':'create_ticket','refund':'load_refunds'})
+        {'complaint':'complaint_risk','refund':'load_refunds'})
     g.add_edge('load_refunds','check_eligibility')
     g.add_edge('check_eligibility','risk_check')
     g.add_edge('risk_check',END)
+    g.add_edge('complaint_risk','create_ticket')
     g.add_edge('create_ticket','answer')
     g.add_edge('answer',END)
     return g.compile()
@@ -143,7 +152,7 @@ def process_task(task):
     state:ServiceState={'task_id':task['id'],'trace_id':task['trace_id'],'tenant_id':task['tenant_id'],
         'user_id':task['user_id'],'role':p.get('role','customer'),'intent':task['intent'],
         'message':p['message'],'order_id':p.get('order_id')}
-    if task['intent']=='refund' and state['role']!='customer':
+    if task['intent'] in {'refund','complaint'} and state['role']!='customer':
         raise PermissionError("CUSTOMER_ROLE_REQUIRED")
     update_task(task['id'],status='running',current_step='workflow')
     emit_event(task['id'],'workflow_start',{'intent':task['intent']})
@@ -151,7 +160,9 @@ def process_task(task):
     if task['intent']!='refund':
         return _complete(task,{'status':'completed','answer':result.get('answer'),
                                'ticket':result.get('ticket'),'refund':None,
-                               'risk':None,'eligibility':None})
+                               'risk':None,'eligibility':None,
+                               'complaint_assessment':result.get('complaint_assessment'),
+                               'complaint_action':result.get('complaint_action')})
     # Both execution engines converge here. Only one shared path writes refunds.
     c=ctx(result)
     assessment=result['assessment']

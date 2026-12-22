@@ -171,3 +171,34 @@ class RefundStatusRequest(BaseModel):
 class RefundStatusResponse(BaseModel):
     changed: bool
     refund: RefundItem
+
+
+class ComplaintAssessment(BaseModel):
+    order_id: str | None
+    policy_version: str
+    score: int = Field(ge=0, le=100)
+    risk_level: Literal["critical", "high", "medium", "low"]
+    recommended_priority: Literal["P0", "P1", "P2", "P3"]
+    assigned_group: str
+    sla_minutes: int
+    reasons: list[str]
+    signals: dict[str, bool]
+
+
+class ComplaintEscalationRequest(BaseModel):
+    expected_priority: Literal["P0", "P1", "P2", "P3"]
+    priority: Literal["P0", "P1", "P2", "P3"]
+    reason: str = Field(min_length=1, max_length=500)
+
+    @field_validator("reason")
+    @classmethod
+    def reason_is_not_blank(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("请输入升级原因")
+        return value
+
+
+class ComplaintEscalationResponse(BaseModel):
+    changed: bool
+    ticket: TicketItem

@@ -1,7 +1,7 @@
 import asyncio,json
 from fastapi import APIRouter,Depends,HTTPException,Path,Query,Response,Header
 from fastapi.responses import StreamingResponse
-from app.api.schemas import ChatRequest,OrderQueryResponse,MockCaseRequest,ApprovalDecision,BadCaseCreate,TicketCreateRequest,TicketCreateResponse,TicketItem,TicketStatusRequest,TicketStatusResponse,LogisticsQueryResponse,RefundAssessment,RefundItem,RefundStatusRequest,RefundStatusResponse
+from app.api.schemas import ChatRequest,OrderQueryResponse,MockCaseRequest,ApprovalDecision,BadCaseCreate,TicketCreateRequest,TicketCreateResponse,TicketItem,TicketStatusRequest,TicketStatusResponse,LogisticsQueryResponse,RefundAssessment,RefundItem,RefundStatusRequest,RefundStatusResponse,ComplaintAssessment,ComplaintEscalationRequest,ComplaintEscalationResponse
 from app.core.config import settings
 from app.core.security import SecurityContext,get_security_context
 from app.db.database import fetch_all,fetch_one,execute,loads,dumps,connect
@@ -11,6 +11,7 @@ from app.services.router import route_intent
 from app.services.logistics_service import lookup_logistics, handle_logistics_query
 from app.services.order_query import query_order
 from app.services.refund_service import assess_refund
+from app.services.complaint_service import assess_complaint, escalate_complaint, ComplaintConflict
 from app.services.refund_lifecycle import get_refund, change_refund_status, RefundStatusConflict
 from app.services.ticket_service import create_customer_ticket
 from app.services.ticket_query import get_ticket, list_tickets
@@ -72,6 +73,19 @@ def refund_assessment(
         raise HTTPException(404, str(e))
 
 
+@router.post('/orders/{order_id}/complaint-assessment', response_model=ComplaintAssessment)
+def complaint_assessment(
+    body: ChatRequest,
+    order_id: str = Path(pattern=r"^O\d{5}$", description="订单编号，例如 O10005"),
+    ctx: SecurityContext = Depends(get_security_context),
+):
+    """Read-only complaint triage; does not create or change tickets."""
+    try:
+        return assess_complaint(ctx, order_id, body.message)
+    except PermissionError as e: raise HTTPException(403,str(e))
+    except ValueError as e: raise HTTPException(404,str(e))
+
+
 @router.post('/chat')
 def chat(
     body:ChatRequest,
@@ -94,6 +108,9 @@ def _chat(body,ctx,idempotency_key=None):
         if intent=='refund':
             if ctx.role!='customer': raise PermissionError('CUSTOMER_ROLE_REQUIRED')
             assess_refund(oid, ctx)  # Reject unauthorized requests before creating tasks.
+        if intent=='complaint':
+            if ctx.role!='customer': raise PermissionError('CUSTOMER_ROLE_REQUIRED')
+            assess_complaint(ctx, oid, body.message)
     except PermissionError as e: raise HTTPException(403,str(e))
     except ValueError as e: raise HTTPException(404,str(e))
     try:
@@ -173,6 +190,17 @@ def update_ticket_status(
     return {"changed": changed, "ticket": ticket}
 
 
+@router.patch('/tickets/{ticket_id}/priority', response_model=ComplaintEscalationResponse)
+def complaint_escalation(ticket_id: str, body: ComplaintEscalationRequest,
+                         ctx: SecurityContext = Depends(get_security_context)):
+    """Staff-only escalation of an active complaint ticket."""
+    try:
+        return escalate_complaint(ctx, ticket_id, body.expected_priority, body.priority, body.reason)
+    except PermissionError as e: raise HTTPException(403,str(e))
+    except LookupError as e: raise HTTPException(404,str(e))
+    except ComplaintConflict as e: raise HTTPException(409,str(e))
+
+
 @router.post('/tickets', response_model=TicketCreateResponse)
 def create_ticket_endpoint(
     body: TicketCreateRequest,
@@ -188,6 +216,8 @@ def create_ticket_endpoint(
         raise HTTPException(403, str(e))
     except ValueError as e:
         raise HTTPException(404, str(e))
+    except ComplaintConflict as e:
+        raise HTTPException(409,str(e))
 
     response.status_code = 201 if created else 200
     return {"created": created, "ticket": ticket}
