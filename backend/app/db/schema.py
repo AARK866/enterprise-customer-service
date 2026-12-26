@@ -32,10 +32,18 @@ CREATE TABLE IF NOT EXISTS refund_task_keys(
  FOREIGN KEY(task_id) REFERENCES tasks(id) ON DELETE CASCADE
 );
 CREATE TABLE IF NOT EXISTS task_events(id INTEGER PRIMARY KEY AUTOINCREMENT,task_id TEXT,event_type TEXT,payload_json TEXT,created_at TEXT DEFAULT CURRENT_TIMESTAMP);
-CREATE TABLE IF NOT EXISTS approval_records(id TEXT PRIMARY KEY,task_id TEXT,order_id TEXT,approver_role TEXT,sequence_no INTEGER,status TEXT,approver_user_id TEXT,comment TEXT,created_at TEXT DEFAULT CURRENT_TIMESTAMP,updated_at TEXT DEFAULT CURRENT_TIMESTAMP);
+CREATE TABLE IF NOT EXISTS approval_records(id TEXT PRIMARY KEY,task_id TEXT,order_id TEXT,approver_role TEXT,sequence_no INTEGER,status TEXT,approver_user_id TEXT,comment TEXT,created_at TEXT DEFAULT CURRENT_TIMESTAMP,updated_at TEXT DEFAULT CURRENT_TIMESTAMP,decided_by_role TEXT);
+CREATE INDEX IF NOT EXISTS idx_approval_task_sequence ON approval_records(task_id,sequence_no);
+CREATE INDEX IF NOT EXISTS idx_task_event_cursor ON task_events(task_id,id);
 CREATE TABLE IF NOT EXISTS trace_steps(id INTEGER PRIMARY KEY AUTOINCREMENT,trace_id TEXT,node TEXT,status TEXT,latency_ms INTEGER,input_json TEXT,output_json TEXT,error TEXT,created_at TEXT DEFAULT CURRENT_TIMESTAMP);
 CREATE TABLE IF NOT EXISTS audit_logs(id INTEGER PRIMARY KEY AUTOINCREMENT,trace_id TEXT,actor_id TEXT,action TEXT,detail_json TEXT,created_at TEXT DEFAULT CURRENT_TIMESTAMP);
 CREATE TABLE IF NOT EXISTS bad_cases(id INTEGER PRIMARY KEY AUTOINCREMENT,trace_id TEXT,query TEXT,error_type TEXT,root_cause TEXT,expected_result_json TEXT,fixed INTEGER DEFAULT 0,created_at TEXT DEFAULT CURRENT_TIMESTAMP);
 '''
 def init_schema():
-    with connect() as c: c.executescript(SCHEMA)
+    with connect() as c:
+        c.executescript(SCHEMA)
+        # Upgrade existing Day 09 databases without inventing legacy role evidence.
+        c.execute("BEGIN IMMEDIATE")
+        columns = {row["name"] for row in c.execute("PRAGMA table_info(approval_records)")}
+        if "decided_by_role" not in columns:
+            c.execute("ALTER TABLE approval_records ADD COLUMN decided_by_role TEXT")

@@ -5,6 +5,7 @@ from app.db.database import execute,fetch_all,fetch_one,dumps,loads,connect
 from app.llm.deepseek import client
 from app.rag.hybrid import retrieve
 from app.services.refund_service import assess_refund, submit_checked_refund
+from app.services.approval_service import verified_approval_chain
 from app.services.complaint_service import assess_complaint, create_or_escalate_complaint
 from app.services.tools import get_customer,get_order,get_logistics,get_refunds,create_ticket
 from app.services.tasking import emit_event,trace_step,update_task,new_id
@@ -102,10 +103,14 @@ GRAPH = _build_graph()
 
 
 def _complete(task, payload, step='done'):
-    update_task(task['id'], status='completed', current_step=step, result=payload)
-    emit_event(task['id'], 'task_completed', payload)
-    execute('INSERT INTO audit_logs(trace_id,actor_id,action,detail_json) VALUES(?,?,?,?)',
-            (task['trace_id'],task['user_id'],'service_workflow_completed',dumps(payload)))
+    with connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute("UPDATE tasks SET status='completed',current_step=?,result_json=?,error=NULL,updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                     (step,dumps(payload),task['id']))
+        conn.execute("INSERT INTO task_events(task_id,event_type,payload_json) VALUES(?,?,?)",
+                     (task['id'],'task_completed',dumps(payload)))
+        conn.execute('INSERT INTO audit_logs(trace_id,actor_id,action,detail_json) VALUES(?,?,?,?)',
+                     (task['trace_id'],task['user_id'],'service_workflow_completed',dumps(payload)))
     return payload
 
 
@@ -123,7 +128,8 @@ def _waiting(task, assessment):
                          (new_id('approval'),task['id'],assessment['order_id'],role,i,'pending'))
         conn.execute("UPDATE tasks SET status='waiting_approval',current_step='human_review',result_json=?,updated_at=CURRENT_TIMESTAMP WHERE id=?",
                      (dumps(payload),task['id']))
-    emit_event(task['id'], 'human_review_required', payload)
+        conn.execute('INSERT INTO task_events(task_id,event_type,payload_json) VALUES(?,?,?)',
+                     (task['id'],'human_review_required',dumps(payload)))
     return payload
 
 
@@ -192,9 +198,9 @@ def resume_after_approval(task):
         raise PermissionError("CUSTOMER_ROLE_REQUIRED")
     # Legacy approvals do not contain an amount-bound assessment; do not
     # treat them as authorization for a changed order.
-    if not rows or any(r['status']!='approved' or r['order_id']!=p['order_id'] for r in rows) or not prior:
+    if not verified_approval_chain(rows,task,prior):
         current=assess_refund(p['order_id'],c)
-        return _review_ticket(task,c,current,'审批记录不完整或属于旧版本，需要重新人工核实。')
+        return _review_ticket(task,c,current,'审批记录缺少有效角色凭证、存在同一审批人或属于旧版本，需要重新人工核实。')
     assessment, refund=submit_checked_refund(
         c,p['order_id'],'approved_refund',approved_assessment=prior,
         approved_roles=[r['approver_role'] for r in rows],

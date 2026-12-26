@@ -15,7 +15,7 @@ export default function AgentLab() {
   const [complaintPreview, setComplaintPreview] = useState<Complaint>();
   const [events, setEvents] = useState<any[]>([]);
   const [busy, setBusy] = useState(false);
-  const es = useRef<EventSource | null>(null);
+  const pollTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const request = useRef(0);
   const refundKey = useRef<string | undefined>(undefined);
 
@@ -26,11 +26,12 @@ export default function AgentLab() {
 
   useEffect(() => {
     api.get('/mock-cases').then(r => setCases(r.data)).catch(() => toast.error('案例加载失败'));
-    return () => { es.current?.close(); request.current++; };
+    return () => { if (pollTimer.current !== null) clearTimeout(pollTimer.current); request.current++; };
   }, []);
 
   function reset() {
-    es.current?.close();
+    if (pollTimer.current !== null) clearTimeout(pollTimer.current);
+    pollTimer.current = null;
     request.current++;
     setResult(undefined);
     setPreview(undefined);
@@ -95,25 +96,31 @@ export default function AgentLab() {
       setResult(r.data);
       if (r.data.task_id) {
         const id = r.data.task_id;
-        if (r.data.idempotent_reuse) {
-          void refreshTask(id, generation);
-          if (!['pending', 'running', 'resume_pending'].includes(r.data.status)) return;
-        }
-        const source = new EventSource(`/api/v1/tasks/${id}/events`);
-        es.current = source;
-        source.onmessage = e => {
-          if (request.current !== generation) { source.close(); return; }
-          const x = JSON.parse(e.data);
-          setEvents(v => [...v, x]);
-          if (['task_completed', 'human_review_required', 'task_failed'].includes(x.event_type)) {
-            source.close();
-            void refreshTask(id, generation);
+        let cursor = 0;
+        // Use authenticated JSON polling instead of a native EventSource,
+        // which cannot attach the current demo user's request headers.
+        const poll = async () => {
+          if (request.current !== generation) return;
+          try {
+            const task = await api.get(`/tasks/${encodeURIComponent(id)}`, { headers: headers(user) });
+            const log = await api.get(`/tasks/${encodeURIComponent(id)}/event-log`, {
+              headers: headers(user), params: { after: cursor, limit: 100 },
+            });
+            if (request.current !== generation) return;
+            setResult((old:any) => old?.task_id === id ? {...old,task:task.data} : old);
+            const batch = log.data as any[];
+            if (batch.length) {
+              cursor = batch[batch.length - 1].id;
+              setEvents(previous => [...previous,...batch.map(e=>({...e,...e.payload}))]);
+            }
+            if (batch.length === 100 || !['completed','failed'].includes(task.data.status)) {
+              pollTimer.current = setTimeout(() => void poll(), 1200);
+            }
+          } catch(e:any) {
+            if (request.current === generation) toast.error(e?.response?.data?.detail || '任务跟踪中断，请重试或刷新结果');
           }
         };
-        source.onerror = () => {
-          source.close();
-          if (request.current === generation) void refreshTask(id, generation);
-        };
+        void poll();
       }
     } catch (e: any) {
       if (request.current === generation) toast.error(e?.response?.data?.detail || String(e));

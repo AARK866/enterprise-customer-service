@@ -1,4 +1,5 @@
 import asyncio,json
+from typing import Literal
 from fastapi import APIRouter,Depends,HTTPException,Path,Query,Response,Header
 from fastapi.responses import StreamingResponse
 from app.api.schemas import ChatRequest,OrderQueryResponse,MockCaseRequest,ApprovalDecision,BadCaseCreate,TicketCreateRequest,TicketCreateResponse,TicketItem,TicketStatusRequest,TicketStatusResponse,LogisticsQueryResponse,RefundAssessment,RefundItem,RefundStatusRequest,RefundStatusResponse,ComplaintAssessment,ComplaintEscalationRequest,ComplaintEscalationResponse
@@ -16,7 +17,8 @@ from app.services.refund_lifecycle import get_refund, change_refund_status, Refu
 from app.services.ticket_service import create_customer_ticket
 from app.services.ticket_query import get_ticket, list_tickets
 from app.services.ticket_status import change_ticket_status, TicketStatusConflict
-from app.services.tasking import create_task,get_task,list_events,IdempotencyConflict
+from app.services.tasking import create_task,get_task,get_visible_task,list_events,IdempotencyConflict
+from app.services.approval_service import list_approvals, decide_approval, ApprovalConflict
 from app.api.sla import router as sla_router
 
 router=APIRouter(prefix='/api/v1')
@@ -122,13 +124,31 @@ def _chat(body,ctx,idempotency_key=None):
     except IdempotencyConflict as e:
         raise HTTPException(409,str(e))
 
+def _visible_task(task_id, ctx):
+    try:
+        return get_visible_task(task_id, ctx)
+    except PermissionError as e:
+        raise HTTPException(403,str(e))
+    except LookupError as e:
+        raise HTTPException(404,str(e))
+
+
 @router.get('/tasks/{task_id}')
-def task(task_id):
-    x=get_task(task_id)
-    if not x: raise HTTPException(404,'task not found')
-    return x
+def task(task_id: str, ctx: SecurityContext=Depends(get_security_context)):
+    return _visible_task(task_id, ctx)
+
+
+@router.get('/tasks/{task_id}/event-log')
+def task_event_log(task_id: str, after: int=Query(0, ge=0),
+                   limit: int=Query(100, ge=1, le=200),
+                   ctx: SecurityContext=Depends(get_security_context)):
+    _visible_task(task_id, ctx)
+    return list_events(task_id,after,limit)
+
+
 @router.get('/tasks/{task_id}/events')
-async def events(task_id):
+async def events(task_id: str, ctx: SecurityContext=Depends(get_security_context)):
+    _visible_task(task_id, ctx)
     async def stream():
         last=0; idle=0
         while True:
@@ -136,7 +156,7 @@ async def events(task_id):
             for e in es:
                 last=e['id']; yield f"data: {json.dumps({'id':e['id'],'event_type':e['event_type'],'created_at':e['created_at'],**e['payload']},ensure_ascii=False)}\n\n"
             t=get_task(task_id)
-            if t and t['status'] in {'completed','failed'} and not es: break
+            if not t or (t['status'] in {'completed','failed'} and not es): break
             idle+=1
             if idle>240: break
             await asyncio.sleep(.5)
@@ -260,36 +280,24 @@ def refund_status(refund_id:str,body:RefundStatusRequest,ctx:SecurityContext=Dep
 
 
 @router.get('/approvals')
-def approvals(ctx: SecurityContext=Depends(get_security_context)):
-    if ctx.role not in {'agent','admin'}: raise HTTPException(403,'STAFF_ROLE_REQUIRED')
-    return fetch_all("""SELECT a.* FROM approval_records a JOIN tasks t ON t.id=a.task_id
-                        WHERE t.tenant_id=? ORDER BY a.created_at DESC,a.sequence_no""",(ctx.tenant_id,))
+def approvals(status: Literal["pending","approved","rejected","cancelled"] | None=None,
+              actionable: bool=False, ctx: SecurityContext=Depends(get_security_context)):
+    try:
+        return list_approvals(ctx,status,actionable)
+    except PermissionError as e:
+        raise HTTPException(403,str(e))
 
 
 @router.post('/approvals/{approval_id}/decision')
-def approve(approval_id,body:ApprovalDecision,ctx: SecurityContext=Depends(get_security_context)):
-    if ctx.role not in {'agent','admin'}: raise HTTPException(403,'STAFF_ROLE_REQUIRED')
-    if body.status not in {'approved','rejected'}: raise HTTPException(400,'status must approved/rejected')
-    with connect() as conn:
-        conn.execute("BEGIN IMMEDIATE")
-        a=conn.execute("""SELECT a.*,t.status AS task_status FROM approval_records a
-                          JOIN tasks t ON t.id=a.task_id WHERE a.id=? AND t.tenant_id=?""",
-                       (approval_id,ctx.tenant_id)).fetchone()
-        if not a: raise HTTPException(404,'approval not found')
-        if a['status']!='pending' or a['task_status']!='waiting_approval':
-            raise HTTPException(409,'APPROVAL_NOT_PENDING')
-        prior=conn.execute("SELECT * FROM approval_records WHERE task_id=? AND sequence_no<? AND status!='approved' ORDER BY sequence_no LIMIT 1",
-                           (a['task_id'],a['sequence_no'])).fetchone()
-        if prior: raise HTTPException(409,f"请先完成前置审批：{prior['approver_role']}")
-        conn.execute('UPDATE approval_records SET status=?,approver_user_id=?,comment=?,updated_at=CURRENT_TIMESTAMP WHERE id=?',
-                     (body.status,ctx.user_id,body.comment,approval_id))
-        if body.status=='rejected':
-            conn.execute("UPDATE approval_records SET status='cancelled' WHERE task_id=? AND status='pending'",(a['task_id'],))
-        allrows=[dict(r) for r in conn.execute('SELECT * FROM approval_records WHERE task_id=? ORDER BY sequence_no',(a['task_id'],))]
-        if any(r['status']=='rejected' for r in allrows) or all(r['status']=='approved' for r in allrows):
-            conn.execute("UPDATE tasks SET status='resume_pending',current_step='approval_resume',updated_at=CURRENT_TIMESTAMP WHERE id=?",(a['task_id'],))
-        return {'approval':next(r for r in allrows if r['id']==approval_id),'all':allrows}
-
+def approve(approval_id: str, body: ApprovalDecision, ctx: SecurityContext=Depends(get_security_context)):
+    try:
+        return decide_approval(ctx,approval_id,body.status,body.comment,body.approver_user_id)
+    except PermissionError as e:
+        raise HTTPException(403,str(e))
+    except LookupError as e:
+        raise HTTPException(404,str(e))
+    except ApprovalConflict as e:
+        raise HTTPException(409,str(e))
 
 @router.get('/knowledge')
 def knowledge():

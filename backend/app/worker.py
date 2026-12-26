@@ -3,7 +3,7 @@ import time
 
 from app.db.schema import init_schema
 from app.services.sla_service import scan_all_tenants
-from app.services.tasking import claim_next_task, update_task
+from app.services.tasking import claim_next_task, mark_task_failed
 from app.workflow.service_graph import process_task, resume_after_approval
 
 SLA_SCAN_INTERVAL_SECONDS = 60
@@ -17,7 +17,7 @@ def run_once():
         if task['status']=='running' and task['current_step']=='approval_resume': resume_after_approval(task)
         else: process_task(task)
     except Exception as e:
-        update_task(task['id'],status='failed',current_step='failed',error=str(e)); print('task failed',task['id'],e)
+        mark_task_failed(task['id'],e); print('task failed',task['id'],e)
     return True
 
 

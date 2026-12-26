@@ -67,7 +67,11 @@ def approvals(task_id):
 
 
 def decide(c, row, status="approved", headers=None):
-    return c.post(f"/api/v1/approvals/{row['id']}/decision", json={"status": status}, headers=headers or STAFF)
+    # Day 10 deliberately separates the two reviewer roles; ordinary staff is read-only.
+    role = row["approver_role"]
+    actor = h(f"{role}-demo", role)
+    return c.post(f"/api/v1/approvals/{row['id']}/decision",
+                  json={"status": status, "comment": "测试审批意见"}, headers=headers or actor)
 
 
 def submitted(oid="O10002"):

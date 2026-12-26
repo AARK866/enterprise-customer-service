@@ -33,9 +33,17 @@ class MockCaseRequest(BaseModel):
 
 
 class ApprovalDecision(BaseModel):
-    status: str
-    approver_user_id: str = "agent-demo"
-    comment: str = ""
+    status: Literal["approved", "rejected"]
+    approver_user_id: str | None = Field(default=None, max_length=128)
+    comment: str = Field(min_length=1, max_length=500)
+
+    @field_validator("comment")
+    @classmethod
+    def comment_not_blank(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("请填写审批意见")
+        return value
 
 
 class BadCaseCreate(BaseModel):

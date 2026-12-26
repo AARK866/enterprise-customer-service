@@ -47,6 +47,19 @@ def get_task(tid):
     r=fetch_one('SELECT * FROM tasks WHERE id=?',(tid,));
     if not r:return None
     r['payload']=loads(r.pop('payload_json','{}'),{}); r['result']=loads(r.pop('result_json','{}'),{}); return r
+def get_visible_task(tid, ctx):
+    if ctx.role not in {"customer", "agent", "admin", "refund_specialist", "service_manager"}:
+        raise PermissionError("TASK_ROLE_NOT_ALLOWED")
+    task = get_task(tid)
+    if task is None or task["tenant_id"] != ctx.tenant_id:
+        raise LookupError("TASK_NOT_FOUND")
+    if ctx.role == "customer" and task["user_id"] != ctx.user_id:
+        raise PermissionError("TASK_ACCESS_DENIED")
+    if ctx.role in {"refund_specialist", "service_manager"} and task["intent"] != "refund":
+        raise PermissionError("TASK_ACCESS_DENIED")
+    return task
+
+
 def update_task(tid,status=None,current_step=None,result=None,error=None):
     r=fetch_one('SELECT * FROM tasks WHERE id=?',(tid,));
     if not r:return
@@ -60,10 +73,23 @@ def claim_next_task():
         task_id=r['id']
     return get_task(task_id)
 def emit_event(tid,event_type,payload): execute('INSERT INTO task_events(task_id,event_type,payload_json) VALUES(?,?,?)',(tid,event_type,dumps(payload)))
-def list_events(tid,after=0):
-    rows=fetch_all('SELECT * FROM task_events WHERE task_id=? AND id>? ORDER BY id',(tid,after))
+def list_events(tid,after=0,limit=None):
+    sql = 'SELECT * FROM task_events WHERE task_id=? AND id>? ORDER BY id'
+    args = (tid,after)
+    if limit is not None:
+        sql += ' LIMIT ?'
+        args += (limit,)
+    rows=fetch_all(sql,args)
     for r in rows:r['payload']=loads(r.pop('payload_json','{}'),{})
     return rows
+def mark_task_failed(tid, error):
+    with connect() as conn:
+        conn.execute("UPDATE tasks SET status='failed',current_step='failed',error=?,updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                     (str(error),tid))
+        conn.execute("INSERT INTO task_events(task_id,event_type,payload_json) VALUES(?,?,?)",
+                     (tid,"task_failed",dumps({"status":"failed"})))
+
+
 def trace_step(trace,node,input_data,fn):
     st=time.perf_counter()
     try:
