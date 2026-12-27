@@ -1,1 +1,242 @@
-import {useEffect,useState} from 'react';import {Table,Tag,Typography} from 'antd';import {api} from '../api/client';export default function Knowledge(){const[d,setD]=useState<any[]>([]);useEffect(()=>{api.get('/knowledge').then(r=>setD(r.data))},[]);return <><Typography.Title level={3}>Knowledge Center</Typography.Title><Table rowKey="id" dataSource={d} expandable={{expandedRowRender:r=><div>{r.content}</div>}} columns={[{title:'标题',dataIndex:'title'},{title:'分类',dataIndex:'category'},{title:'产品',dataIndex:'product_type'},{title:'版本',dataIndex:'version'},{title:'状态',dataIndex:'status',render:x=><Tag color={x==='active'?'green':'default'}>{x}</Tag>},{title:'生效时间',dataIndex:'effective_from'}]}/></>}
+import { useEffect, useRef, useState } from 'react';
+import { Alert, Button, Card, Form, Input, Modal, Select, Space, Table, Tag, Typography, message } from 'antd';
+import { api, headers } from '../api/client';
+
+type Role = 'admin' | 'agent' | 'customer';
+type Status = 'draft' | 'active' | 'inactive';
+type Document = {
+  id: string; document_key: string; title: string; category: string; product_type: string;
+  version: string; status: Status; effective_from: string; content: string; keywords: string[];
+  source_name: string | null; content_sha256: string;
+};
+type ImportForm = {
+  document_key: string; title: string; category: string; product_type: string; version: string;
+  effective_from: string; content: string; keywords_text?: string; source_name?: string;
+};
+type SearchResult = Document & { bm25_score: number; vector_score: number; rrf_score: number; rerank_score: number };
+const roles: Record<Role,{id:string; name:string}> = {
+  admin:{id:'knowledge-admin-demo',name:'知识库管理员'},
+  agent:{id:'support-agent',name:'客服（只读）'},
+  customer:{id:'U1001',name:'客户（仅有效知识）'},
+};
+const statusLabels: Record<Status,string> = {draft:'草稿',active:'已发布',inactive:'已停用'};
+const statusColors: Record<Status,string> = {draft:'warning',active:'success',inactive:'default'};
+const today = () => new Date().toISOString().slice(0,10);
+const slugRule = /^[a-z0-9][a-z0-9_-]*$/;
+const errorText = (error:any) => {
+  const detail=error?.response?.data?.detail;
+  const labels:Record<string,string>= {
+    KNOWLEDGE_VERSION_EXISTS:'该文档版本已存在，请填写新版本号。',
+    KNOWLEDGE_DOCUMENT_SCOPE_IMMUTABLE:'同一文档的分类和产品范围不能修改。',
+    KNOWLEDGE_NOT_EFFECTIVE_YET:'尚未到生效日期，不能发布。',
+    KNOWLEDGE_STATUS_CONFLICT:'状态已改变，请刷新后重试。',
+    KNOWLEDGE_OLDER_EFFECTIVE_DATE:'不能用更早生效的版本覆盖当前有效版本。',
+    KNOWLEDGE_ADMIN_REQUIRED:'当前角色没有管理权限。',
+  };
+  return typeof detail==='string' ? (labels[detail]||detail) : '操作失败，请检查输入或服务状态。';
+};
+
+export default function Knowledge() {
+  const [role,setRole]=useState<Role>('admin');
+  const [rows,setRows]=useState<Document[]>([]);
+  const [status,setStatus]=useState<Status>();
+  const [page,setPage]=useState(0);
+  const [loading,setLoading]=useState(true);
+  const [error,setError]=useState('');
+  const [revision,setRevision]=useState(0);
+  const [importOpen,setImportOpen]=useState(false);
+  const [form]=Form.useForm<ImportForm>();
+  const [reading,setReading]=useState(false);
+  const [saving,setSaving]=useState(false);
+  const [transition,setTransition]=useState<{row:Document;status:Status}|null>(null);
+  const [reason,setReason]=useState('');
+  const [query,setQuery]=useState('电子发票怎么开？');
+  const [searchCategory,setSearchCategory]=useState('');
+  const [productType,setProductType]=useState('');
+  const [results,setResults]=useState<SearchResult[]|null>(null);
+  const [searching,setSearching]=useState(false);
+  const searchGeneration=useRef(0);
+  const searchAbort=useRef<AbortController|null>(null);
+  const size=30;
+  const identity=roles[role];
+
+  useEffect(()=>{
+    const controller=new AbortController();
+    setRows([]);setError('');setLoading(true);
+    api.get<Document[]>('/knowledge',{headers:headers(identity.id,role),
+      params:{status,limit:size,offset:page*size},signal:controller.signal})
+      .then(r=>{if(!controller.signal.aborted)setRows(r.data);})
+      .catch(e=>{if(!controller.signal.aborted)setError(errorText(e));})
+      .finally(()=>{if(!controller.signal.aborted)setLoading(false);});
+    return ()=>controller.abort();
+  },[role,identity.id,status,page,revision]);
+
+  useEffect(()=>()=>{searchAbort.current?.abort();searchGeneration.current++;},[]);
+
+  function invalidateSearch(){
+    searchGeneration.current++;searchAbort.current?.abort();setResults(null);setSearching(false);
+  }
+
+  function openImport(row?:Document){
+    form.resetFields();
+    form.setFieldsValue(row ? {
+      document_key:row.document_key,title:row.title,category:row.category,product_type:row.product_type,
+      version:'',effective_from:today(),content:row.content,keywords_text:row.keywords.join('，'),source_name:undefined,
+    } : {product_type:'all',effective_from:today()});
+    setImportOpen(true);
+  }
+
+  async function readFile(file:File|undefined){
+    if(!file)return;
+    if(!/\.(txt|md)$/i.test(file.name)||file.size>100000){
+      message.error('请选择 100 KB 以内的 UTF-8 TXT 或 Markdown 文件。');return;
+    }
+    setReading(true);
+    try{
+      const content=new TextDecoder('utf-8',{fatal:true}).decode(await file.arrayBuffer());
+      if(!content.trim()||[...content].length>20000)throw new Error('内容为空或超过 20000 字符');
+      form.setFieldsValue({content,source_name:file.name});
+      if(!form.getFieldValue('title'))form.setFieldValue('title',file.name.replace(/\.[^.]+$/,''));
+      message.success('文本已载入，请检查后保存草稿。');
+    }catch{message.error('无法读取有效 UTF-8 文本，或内容超过 20000 字符。');}
+    finally{setReading(false);}
+  }
+
+  async function submit(values:ImportForm){
+    setSaving(true);
+    try{
+      const {keywords_text,...body}=values;
+      await api.post('/knowledge',{...body,source_name:body.source_name||null,
+        keywords:(keywords_text||'').split(/[,，;；\n]/).map(x=>x.trim()).filter(Boolean)},
+        {headers:headers(identity.id,role)});
+      message.success('草稿已保存，发布后才可检索。');setImportOpen(false);
+      setStatus('draft');setPage(0);setRevision(v=>v+1);invalidateSearch();
+    }catch(e:any){message.error(errorText(e));}
+    finally{setSaving(false);}
+  }
+
+  function requestStatus(row:Document,target:Status){
+    setReason('');setTransition({row,status:target});
+  }
+
+  async function changeStatus(){
+    if(!transition||!reason.trim()||saving)return;
+    setSaving(true);
+    try{
+      const r=await api.patch(`/knowledge/${encodeURIComponent(transition.row.id)}/status`,
+        {expected_status:transition.row.status,status:transition.status,reason:reason.trim()},
+        {headers:headers(identity.id,role)});
+      message.success(transition.status==='active'?`发布成功，停用旧版本 ${r.data.retired_ids.length} 条`:'已停用');
+      setTransition(null);setPage(0);setStatus(undefined);setRevision(v=>v+1);invalidateSearch();
+    }catch(e:any){message.error(errorText(e));if(e?.response?.status===409){setTransition(null);setRevision(v=>v+1);}}
+    finally{setSaving(false);}
+  }
+
+  async function search(){
+    if(!query.trim())return;
+    searchAbort.current?.abort();
+    const controller=new AbortController();searchAbort.current=controller;
+    const generation=++searchGeneration.current;
+    setSearching(true);setResults(null);
+    try{
+      const r=await api.get<{items:SearchResult[]}>('/knowledge/search',{
+        headers:headers(identity.id,role),signal:controller.signal,
+        params:{q:query.trim(),category:searchCategory.trim()||undefined,product_type:productType.trim()||undefined,top_n:5},
+      });
+      if(generation===searchGeneration.current)setResults(r.data.items);
+    }catch(e:any){if(generation===searchGeneration.current)message.error(errorText(e));}
+    finally{if(generation===searchGeneration.current)setSearching(false);}
+  }
+
+  return <Space direction="vertical" size={16} style={{width:'100%'}}>
+    <Space wrap style={{width:'100%',justifyContent:'space-between'}}>
+      <Typography.Title level={3} style={{margin:0}}>Knowledge Center / 知识库</Typography.Title>
+      <Space>
+        <Select<Role> value={role} style={{width:180}} disabled={saving||importOpen||!!transition}
+          options={Object.entries(roles).map(([value,x])=>({value:value as Role,label:x.name}))}
+          onChange={value=>{invalidateSearch();setRows([]);setRole(value);setStatus(undefined);setPage(0);}}/>
+        <Button onClick={()=>setRevision(v=>v+1)} loading={loading}>刷新</Button>
+        {role==='admin'&&<Button type="primary" disabled={loading} onClick={()=>openImport()}>导入知识</Button>}
+      </Space>
+    </Space>
+    <Alert type="info" showIcon message="演示权限：管理员可以导入、发布、停用；客服可看版本历史，客户只看已发布且生效的内容。文档按租户隔离。"/>
+    {error&&<Alert type="error" message={error} showIcon/>}
+    <Card title="知识版本" extra={role!=='customer'&&<Select<Status> value={status} allowClear placeholder="全部状态" style={{width:130}}
+      options={(['draft','active','inactive'] as Status[]).map(value=>({value,label:statusLabels[value]}))}
+      onChange={value=>{setStatus(value);setPage(0);}}/>}>
+      <Table<Document> rowKey="id" loading={loading} dataSource={rows} pagination={false} scroll={{x:1050}}
+        expandable={{expandedRowRender:r=><Space direction="vertical" style={{width:'100%'}}>
+          <Typography.Text>文档标识：{r.document_key} · 来源：{r.source_name||'文本录入'}</Typography.Text>
+          <Typography.Text>关键词：{r.keywords.join('、')||'—'}</Typography.Text>
+          <pre style={{whiteSpace:'pre-wrap',overflowWrap:'anywhere',maxHeight:350,overflow:'auto'}}>{r.content}</pre>
+          <Typography.Text type="secondary" style={{overflowWrap:'anywhere'}}>SHA-256: {r.content_sha256}</Typography.Text>
+        </Space>}}
+        columns={[
+          {title:'标题',dataIndex:'title',width:220,ellipsis:true},{title:'文档标识',dataIndex:'document_key',width:180,ellipsis:true},
+          {title:'分类',dataIndex:'category'},{title:'产品',dataIndex:'product_type'},
+          {title:'版本',dataIndex:'version'},{title:'状态',dataIndex:'status',render:(v:Status)=><Tag color={statusColors[v]}>{statusLabels[v]||v}</Tag>},
+          {title:'生效日期（UTC）',dataIndex:'effective_from'},
+          ...(role==='admin'?[{title:'操作',width:220,render:(_:unknown,r:Document)=><Space wrap>
+            {r.status==='draft'&&<Button size="small" type="primary" onClick={()=>requestStatus(r,'active')}>发布</Button>}
+            {r.status!=='inactive'&&<Button size="small" danger onClick={()=>requestStatus(r,'inactive')}>停用</Button>}
+            <Button size="small" onClick={()=>openImport(r)}>新版本</Button>
+          </Space>}]:[]),
+        ]}/>
+      <Space style={{marginTop:12}}>
+        <Button disabled={!page||loading} onClick={()=>setPage(p=>p-1)}>上一页</Button>
+        <Typography.Text>第 {page+1} 页</Typography.Text>
+        <Button disabled={rows.length<size||loading} onClick={()=>setPage(p=>p+1)}>下一页</Button>
+      </Space>
+    </Card>
+    <Card title="检索预览">
+      <Space direction="vertical" style={{width:'100%'}}>
+        <Input.Search value={query} onChange={e=>setQuery(e.target.value)} enterButton="检索" onSearch={()=>void search()}
+          placeholder="输入客户问题" loading={searching} maxLength={2000}/>
+        <Space wrap>
+          <Input value={searchCategory} onChange={e=>setSearchCategory(e.target.value)} placeholder="分类（可选，如 invoice）"/>
+          <Input value={productType} onChange={e=>setProductType(e.target.value)} placeholder="产品（可选，如 electronics）"/>
+        </Space>
+        {results?.length===0&&<Alert type="warning" message="未找到匹配且有效的知识。"/>}
+        {results?.map(r=><Card size="small" key={r.id} title={r.title}>
+          <Space wrap><Tag color="green">{r.version}</Tag><Tag>{r.category}</Tag>
+            <Typography.Text type="secondary">融合排序分数 {r.rerank_score.toFixed(4)}</Typography.Text></Space>
+          <div style={{whiteSpace:'pre-wrap',overflowWrap:'anywhere',maxHeight:250,overflow:'auto',marginTop:8}}>{r.content}</div>
+        </Card>)}
+      </Space>
+    </Card>
+    <Modal title="导入知识草稿" forceRender open={importOpen} width={720} onCancel={()=>{if(!saving&&!reading)setImportOpen(false);}}
+      onOk={()=>form.submit()} confirmLoading={saving} okButtonProps={{disabled:reading}}>
+      <Form form={form} layout="vertical" onFinish={submit} disabled={saving||reading}>
+        <Form.Item label="本地 UTF-8 文本文件（可选）">
+          <input type="file" accept=".txt,.md,text/plain,text/markdown" disabled={saving||reading}
+            onChange={e=>{const file=e.target.files?.[0];e.target.value='';void readFile(file);}}/>
+        </Form.Item>
+        <Form.Item name="source_name" hidden><Input/></Form.Item>
+        <Form.Item name="document_key" label="文档标识（同一文档的版本使用同一标识）" rules={[{required:true,pattern:slugRule,max:80}]}>
+          <Input placeholder="例如 electronic-invoice-guide"/>
+        </Form.Item>
+        <Form.Item name="title" label="标题" rules={[{required:true,max:160}]}><Input/></Form.Item>
+        <Space wrap>
+          <Form.Item name="category" label="分类" rules={[{required:true,pattern:slugRule,max:80}]}><Input placeholder="invoice"/></Form.Item>
+          <Form.Item name="product_type" label="产品范围" rules={[{required:true,pattern:slugRule,max:80}]}><Input placeholder="all"/></Form.Item>
+          <Form.Item name="version" label="版本号" rules={[{required:true,max:40,pattern:/^[A-Za-z0-9][A-Za-z0-9._-]*$/}]}><Input placeholder="2026-v2"/></Form.Item>
+          <Form.Item name="effective_from" label="生效日期 UTC" rules={[{required:true}]}><Input type="date"/></Form.Item>
+        </Space>
+        <Form.Item name="keywords_text" label="关键词（逗号或换行分隔）"><Input placeholder="电子发票，税号"/></Form.Item>
+        <Form.Item name="content" label="知识正文" rules={[{required:true,max:20000,whitespace:true}]}>
+          <Input.TextArea rows={8} showCount maxLength={20000} placeholder="粘贴或导入纯文本"/>
+        </Form.Item>
+      </Form>
+    </Modal>
+    <Modal title={transition?.status==='active'?'发布知识版本':'停用知识版本'} open={!!transition}
+      onCancel={()=>{if(!saving)setTransition(null);}} onOk={()=>void changeStatus()} confirmLoading={saving}
+      okButtonProps={{disabled:!reason.trim(),danger:transition?.status==='inactive'}}>
+      <Space direction="vertical" style={{width:'100%'}}>
+        <Typography.Text>{transition?.row.title} · {transition?.row.version}</Typography.Text>
+        {transition?.status==='active'&&<Alert type="warning" message="发布后将自动停用该文档的其他已发布版本。"/>}
+        <Input.TextArea value={reason} onChange={e=>setReason(e.target.value)} rows={3} maxLength={500} showCount
+          placeholder="填写变更原因（必填）" disabled={saving}/>
+      </Space>
+    </Modal>
+  </Space>;
+}

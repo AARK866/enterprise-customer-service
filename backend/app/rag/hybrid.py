@@ -1,31 +1,57 @@
-import math,re
+"""Lightweight lexical/Jaccard RRF retrieval; not a real embedding model."""
+import math
+import re
 from collections import Counter
-from app.db.database import fetch_all, loads
+from app.services.knowledge_service import visible_active_documents
 
-def _tokens(text): return re.findall(r'[\w\u4e00-\u9fff]+', (text or '').lower())
+
+def _tokens(text):
+    # Chinese paragraphs have no spaces. Bigrams give simple overlap without
+    # installing a tokenizer; Latin words and numbers retain whole-token matching.
+    terms = []
+    for word in re.findall(r"[a-z0-9_]+|[\u3400-\u9fff]+", (text or "").lower()):
+        if '\u3400' <= word[0] <= '\u9fff' and len(word) > 1:
+            terms.extend(word[i:i+2] for i in range(len(word)-1))
+        else:
+            terms.append(word)
+    return terms
+
+
 def _lexical(query,text):
     q=_tokens(query); t=_tokens(text)
     if not q or not t: return 0.0
-    tc=Counter(t); return sum((1+math.log(tc[x])) for x in q if tc[x]) / max(len(q),1)
+    tc=Counter(t)
+    return sum((1+math.log(tc[x])) for x in q if tc[x]) / max(len(q),1)
+
+
 def _vectorish(query,text):
     q=set(_tokens(query)); t=set(_tokens(text))
     return len(q&t)/max(len(q|t),1)
-def retrieve(query, category=None, product_type=None, top_n=5):
-    rows=fetch_all("SELECT * FROM knowledge WHERE status='active' ORDER BY effective_from DESC")
+
+
+def retrieve(query, category=None, product_type=None, top_n=5, *, tenant_id="TENANT-DEMO"):
+    rows=visible_active_documents(tenant_id, category, product_type)
     filtered=[]
     for r in rows:
-        if category and r['category']!=category: continue
-        if product_type and r['product_type'] not in {product_type,'all'}: continue
-        r['keywords']=loads(r.pop('keywords_json','[]'),[])
-        text=r['title']+' '+r['content']+' '+' '.join(r['keywords'])
-        r['bm25_score']=round(_lexical(query,text),4); r['vector_score']=round(_vectorish(query,text),4)
+        text=(r['title'] or '')+' '+(r['content'] or '')+' '+' '.join(r['keywords'])
+        lexical=_lexical(query,text)
+        overlap=_vectorish(query,text)
+        if not lexical and not overlap:
+            continue  # RRF must not turn unrelated zero-score documents into evidence.
+        r['bm25_score']=round(lexical,4)
+        r['vector_score']=round(overlap,4)
         filtered.append(r)
-    a=sorted(filtered,key=lambda x:x['bm25_score'],reverse=True); b=sorted(filtered,key=lambda x:x['vector_score'],reverse=True)
+    a=sorted(filtered,key=lambda x:x['bm25_score'],reverse=True)
+    b=sorted(filtered,key=lambda x:x['vector_score'],reverse=True)
     rrf={}; byid={}
     for ranker in (a,b):
         for rank,row in enumerate(ranker,1):
-            rrf[row['id']]=rrf.get(row['id'],0)+1/(60+rank); byid[row['id']]=row
+            rrf[row['id']]=rrf.get(row['id'],0)+1/(60+rank)
+            byid[row['id']]=row
     out=[]
     for k,v in sorted(rrf.items(),key=lambda x:x[1],reverse=True):
-        row=byid[k]; row['rrf_score']=round(v,6); row['rerank_score']=round(v*100+row['bm25_score']*0.05+row['vector_score'],4); out.append(row)
+        row=byid[k]
+        row['rrf_score']=round(v,6)
+        row['rerank_score']=round(v*100+row['bm25_score']*0.05+row['vector_score'],4)
+        out.append(row)
     return sorted(out,key=lambda x:x['rerank_score'],reverse=True)[:top_n]

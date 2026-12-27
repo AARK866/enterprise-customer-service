@@ -20,9 +20,12 @@ from app.services.ticket_status import change_ticket_status, TicketStatusConflic
 from app.services.tasking import create_task,get_task,get_visible_task,list_events,IdempotencyConflict
 from app.services.approval_service import list_approvals, decide_approval, ApprovalConflict
 from app.api.sla import router as sla_router
+from app.api.knowledge import router as knowledge_router
+from app.services.knowledge_service import require_read
 
 router=APIRouter(prefix='/api/v1')
 router.include_router(sla_router)
+router.include_router(knowledge_router)
 
 @router.get('/runtime')
 def runtime():
@@ -101,7 +104,12 @@ def chat(
 def _chat(body,ctx,idempotency_key=None):
     r=route_intent(body.message); intent=r['intent']; oid=r.get('order_id')
     if intent=='faq':
-        docs=retrieve(body.message,top_n=3); answer=docs[0]['content'] if docs else '当前知识库没有足够依据。'; return {'mode':'direct_rag','intent':intent,'answer':answer,'citations':[{'title':x['title'],'version':x['version']} for x in docs]}
+        try: require_read(ctx)
+        except PermissionError as e: raise HTTPException(403,str(e))
+        docs=retrieve(body.message,top_n=1,tenant_id=ctx.tenant_id)
+        answer=docs[0]['content'] if docs else '当前知识库没有足够依据。'
+        return {'mode':'direct_rag','intent':intent,'answer':answer,'citations':[
+            {key:x[key] for key in ('id','document_key','title','version','effective_from')} for x in docs]}
     if intent=='chat': return {'mode':'chat','intent':intent,'answer':'你好，我可以帮你查询订单、物流、退款政策或创建售后工单。'}
     if not oid: raise HTTPException(400,'请提供订单号，例如 O10001')
     try:
@@ -299,14 +307,13 @@ def approve(approval_id: str, body: ApprovalDecision, ctx: SecurityContext=Depen
     except ApprovalConflict as e:
         raise HTTPException(409,str(e))
 
-@router.get('/knowledge')
-def knowledge():
-    rows=fetch_all('SELECT * FROM knowledge ORDER BY category,effective_from DESC')
-    for r in rows:r['keywords']=loads(r.pop('keywords_json','[]'),[])
-    return rows
 @router.get('/traces')
-def traces(limit:int=300):
-    rows=fetch_all('SELECT * FROM trace_steps ORDER BY id DESC LIMIT ?',(min(limit,1000),))
+def traces(limit:int=Query(300,ge=1,le=1000),ctx: SecurityContext=Depends(get_security_context)):
+    if ctx.role not in {"agent","admin"}: raise HTTPException(403,"STAFF_ROLE_REQUIRED")
+    # The retrieval node can contain tenant-specific knowledge content.
+    rows=fetch_all("""SELECT s.* FROM trace_steps s
+        WHERE EXISTS (SELECT 1 FROM tasks t WHERE t.trace_id=s.trace_id AND t.tenant_id=?)
+        ORDER BY s.id DESC LIMIT ?""",(ctx.tenant_id,limit))
     for r in rows:r['input']=loads(r.pop('input_json','{}'),{});r['output']=loads(r.pop('output_json','{}'),{})
     return rows
 @router.get('/dashboard')
