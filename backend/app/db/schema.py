@@ -6,6 +6,20 @@ CREATE TABLE IF NOT EXISTS logistics(order_id TEXT PRIMARY KEY,status TEXT,last_
 CREATE TABLE IF NOT EXISTS knowledge(id TEXT PRIMARY KEY,category TEXT,product_type TEXT,title TEXT,version TEXT,status TEXT,effective_from TEXT,content TEXT,keywords_json TEXT);
 CREATE TABLE IF NOT EXISTS refund_requests(id TEXT PRIMARY KEY,tenant_id TEXT,user_id TEXT,order_id TEXT,idempotency_key TEXT UNIQUE,amount REAL,status TEXT,external_refund_id TEXT,reason TEXT,created_at TEXT DEFAULT CURRENT_TIMESTAMP);
 CREATE TABLE IF NOT EXISTS tickets(id TEXT PRIMARY KEY,tenant_id TEXT,user_id TEXT,order_id TEXT,category TEXT,priority TEXT,status TEXT,description TEXT,assigned_group TEXT,sla_due_at TEXT,source TEXT,created_at TEXT DEFAULT CURRENT_TIMESTAMP);
+CREATE TABLE IF NOT EXISTS sla_alerts(
+ id INTEGER PRIMARY KEY AUTOINCREMENT,
+ tenant_id TEXT NOT NULL,
+ ticket_id TEXT NOT NULL,
+ deadline_utc TEXT NOT NULL,
+ alert_type TEXT NOT NULL CHECK(alert_type IN ('warning','overdue')),
+ priority TEXT NOT NULL,
+ remaining_seconds INTEGER NOT NULL,
+ created_at TEXT NOT NULL,
+ UNIQUE(tenant_id,ticket_id,deadline_utc,alert_type),
+ FOREIGN KEY(ticket_id) REFERENCES tickets(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_sla_alerts_tenant_id ON sla_alerts(tenant_id,id DESC);
+CREATE INDEX IF NOT EXISTS idx_tickets_sla_scan ON tickets(status,tenant_id);
 CREATE TABLE IF NOT EXISTS tasks(id TEXT PRIMARY KEY,trace_id TEXT,tenant_id TEXT,user_id TEXT,intent TEXT,status TEXT,current_step TEXT,payload_json TEXT,result_json TEXT,error TEXT,created_at TEXT DEFAULT CURRENT_TIMESTAMP,updated_at TEXT DEFAULT CURRENT_TIMESTAMP);
 CREATE TABLE IF NOT EXISTS refund_task_keys(
  tenant_id TEXT NOT NULL,

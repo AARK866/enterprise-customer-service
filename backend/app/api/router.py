@@ -17,7 +17,10 @@ from app.services.ticket_service import create_customer_ticket
 from app.services.ticket_query import get_ticket, list_tickets
 from app.services.ticket_status import change_ticket_status, TicketStatusConflict
 from app.services.tasking import create_task,get_task,list_events,IdempotencyConflict
+from app.api.sla import router as sla_router
+
 router=APIRouter(prefix='/api/v1')
+router.include_router(sla_router)
 
 @router.get('/runtime')
 def runtime():
