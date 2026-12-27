@@ -1,11 +1,23 @@
 from hashlib import sha256
 
 from app.db.database import connect
+from app.rag.chunking import sync_chunks
 SCHEMA=r'''
 CREATE TABLE IF NOT EXISTS customers(id TEXT PRIMARY KEY,tenant_id TEXT,user_name TEXT,vip_level TEXT,account_age_days INTEGER,recent_ticket_count INTEGER,recent_refund_count INTEGER,complaint_count_30d INTEGER);
 CREATE TABLE IF NOT EXISTS orders(id TEXT PRIMARY KEY,tenant_id TEXT,user_id TEXT,amount REAL,status TEXT,payment_status TEXT,shipment_status TEXT,tracking_no TEXT,product_type TEXT,created_at TEXT,delivered_at TEXT);
 CREATE TABLE IF NOT EXISTS logistics(order_id TEXT PRIMARY KEY,status TEXT,last_event TEXT,last_update_hours INTEGER,updated_at TEXT,FOREIGN KEY(order_id) REFERENCES orders(id));
 CREATE TABLE IF NOT EXISTS knowledge(id TEXT PRIMARY KEY,category TEXT,product_type TEXT,title TEXT,version TEXT,status TEXT,effective_from TEXT,content TEXT,keywords_json TEXT,tenant_id TEXT NOT NULL DEFAULT 'TENANT-DEMO',document_key TEXT NOT NULL DEFAULT '',source_name TEXT,content_sha256 TEXT);
+CREATE TABLE IF NOT EXISTS knowledge_chunks(
+ id TEXT PRIMARY KEY,
+ knowledge_id TEXT NOT NULL REFERENCES knowledge(id) ON DELETE CASCADE,
+ chunk_index INTEGER NOT NULL CHECK(chunk_index>=0),
+ start_offset INTEGER NOT NULL CHECK(start_offset>=0),
+ end_offset INTEGER NOT NULL CHECK(end_offset>start_offset),
+ content TEXT NOT NULL,
+ content_sha256 TEXT NOT NULL,
+ algorithm_version TEXT NOT NULL,
+ UNIQUE(knowledge_id,chunk_index)
+);
 CREATE TABLE IF NOT EXISTS refund_requests(id TEXT PRIMARY KEY,tenant_id TEXT,user_id TEXT,order_id TEXT,idempotency_key TEXT UNIQUE,amount REAL,status TEXT,external_refund_id TEXT,reason TEXT,created_at TEXT DEFAULT CURRENT_TIMESTAMP);
 CREATE TABLE IF NOT EXISTS tickets(id TEXT PRIMARY KEY,tenant_id TEXT,user_id TEXT,order_id TEXT,category TEXT,priority TEXT,status TEXT,description TEXT,assigned_group TEXT,sla_due_at TEXT,source TEXT,created_at TEXT DEFAULT CURRENT_TIMESTAMP);
 CREATE TABLE IF NOT EXISTS sla_alerts(
@@ -80,3 +92,7 @@ def init_schema():
             c.execute("UPDATE knowledge SET document_key=?,content_sha256=? WHERE id=?", (key,digest,row["id"]))
         c.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_knowledge_version ON knowledge(tenant_id,document_key,version)")
         c.execute("CREATE INDEX IF NOT EXISTS idx_knowledge_scope ON knowledge(tenant_id,status,category,product_type)")
+        # Day 12: backfill existing documents without altering their immutable content.
+        for row in c.execute("""SELECT k.id,k.content FROM knowledge k
+            WHERE NOT EXISTS (SELECT 1 FROM knowledge_chunks ch WHERE ch.knowledge_id=k.id)""").fetchall():
+            sync_chunks(c,row["id"],row["content"])

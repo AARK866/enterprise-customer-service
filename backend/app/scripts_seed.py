@@ -1,4 +1,5 @@
 from hashlib import sha256
+from app.rag.chunking import sync_chunks
 from app.db.schema import init_schema, legacy_document_key
 from app.db.database import connect, dumps
 from app.fixtures.mock_data import CUSTOMERS,ORDERS,LOGISTICS,KNOWLEDGE
@@ -16,6 +17,7 @@ def seed():
                          tenant_id,document_key,source_name,content_sha256) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)''',
                       (x['id'],x['category'],x['product_type'],x['title'],x['version'],x['status'],x['effective_from'],x['content'],
                        dumps(x['keywords']),'TENANT-DEMO',legacy_document_key(x['id']),None,sha256(x['content'].encode()).hexdigest()))
+            sync_chunks(c,x['id'],x['content'])
         c.execute("INSERT INTO refund_requests(id,tenant_id,user_id,order_id,idempotency_key,amount,status,external_refund_id,reason) VALUES(?,?,?,?,?,?,?,?,?)",('RR-HISTORY-10004','TENANT-DEMO','U1004','O10004','refund:TENANT-DEMO:O10004',899,'accepted','RF-HISTORY-10004','historical_refund'))
         c.execute("INSERT INTO tickets(id,tenant_id,user_id,order_id,category,priority,status,description,assigned_group,sla_due_at,source) VALUES(?,?,?,?,?,?,?,?,?,?,?)",('T-HISTORY-U1005-1','TENANT-DEMO','U1005','O10005','after_sales','P2','resolved','商品故障第一次售后','after_sales','2026-09-06T10:00:00','human'))
         c.execute("INSERT INTO tickets(id,tenant_id,user_id,order_id,category,priority,status,description,assigned_group,sla_due_at,source) VALUES(?,?,?,?,?,?,?,?,?,?,?)",('T-HISTORY-U1005-2','TENANT-DEMO','U1005','O10005','after_sales','P2','resolved','商品故障第二次售后','after_sales','2026-09-10T10:00:00','human'))

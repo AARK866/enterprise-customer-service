@@ -109,7 +109,7 @@ def _chat(body,ctx,idempotency_key=None):
         docs=retrieve(body.message,top_n=1,tenant_id=ctx.tenant_id)
         answer=docs[0]['content'] if docs else '当前知识库没有足够依据。'
         return {'mode':'direct_rag','intent':intent,'answer':answer,'citations':[
-            {key:x[key] for key in ('id','document_key','title','version','effective_from')} for x in docs]}
+            {key:x[key] for key in ('id','document_key','title','version','effective_from','chunk_id','chunk_index','start_offset','end_offset')} for x in docs]}
     if intent=='chat': return {'mode':'chat','intent':intent,'answer':'你好，我可以帮你查询订单、物流、退款政策或创建售后工单。'}
     if not oid: raise HTTPException(400,'请提供订单号，例如 O10001')
     try:

@@ -1,4 +1,4 @@
-"""Day 11 knowledge import, status management and read-only retrieval preview."""
+"""Knowledge versions, publishing, chunk management and retrieval preview."""
 from datetime import date
 from typing import Annotated, Literal
 from unicodedata import category as unicode_category
@@ -108,3 +108,24 @@ def import_knowledge(body: KnowledgeImport,ctx: SecurityContext=Depends(get_secu
 def update_knowledge_status(knowledge_id: str,body: KnowledgeStatusChange,
                             ctx: SecurityContext=Depends(get_security_context)):
     return _run(service.change_status,ctx,knowledge_id,body.expected_status,body.status,body.reason)
+
+class ReindexRequest(BaseModel):
+    reason: str = Field(min_length=1,max_length=500)
+
+    @field_validator("reason")
+    @classmethod
+    def valid_reason(cls,value):
+        if not value.strip():
+            raise ValueError("请填写重建原因")
+        return value.strip()
+
+
+@router.get("/knowledge/{knowledge_id}/chunks")
+def knowledge_chunks(knowledge_id: str,ctx: SecurityContext=Depends(get_security_context)):
+    return _run(service.list_chunks,ctx,knowledge_id)
+
+
+@router.post("/knowledge/{knowledge_id}/reindex")
+def reindex_knowledge(knowledge_id: str,body: ReindexRequest,
+                      ctx: SecurityContext=Depends(get_security_context)):
+    return _run(service.reindex_document,ctx,knowledge_id,body.reason)

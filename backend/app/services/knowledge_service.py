@@ -5,6 +5,7 @@ from hashlib import sha256
 from app.core.security import SecurityContext
 from app.db.database import connect, dumps, loads
 from app.services.tasking import new_id
+from app.rag.chunking import make_chunks, read_chunks, sync_chunks
 
 READ_ALL_ROLES = {"agent", "admin"}
 READ_ROLES = READ_ALL_ROLES | {"customer", "refund_specialist", "service_manager"}
@@ -44,10 +45,14 @@ def decode_row(row):
     return result
 
 
+DOCUMENT_SELECT = """SELECT knowledge.*, (SELECT COUNT(*) FROM knowledge_chunks ch
+    WHERE ch.knowledge_id=knowledge.id) AS chunk_count FROM knowledge"""
+
+
 def visible_active_documents(tenant_id, category=None, product_type=None):
-    """Single source of truth for all customer-facing retrieval eligibility."""
+    """Published document listing with effective-date and tenant filtering."""
     with connect() as conn:
-        sql = "SELECT * FROM knowledge WHERE tenant_id=? AND status='active'"
+        sql = DOCUMENT_SELECT + " WHERE tenant_id=? AND status='active'"
         args = [tenant_id]
         if category:
             sql += " AND category=?"
@@ -60,6 +65,56 @@ def visible_active_documents(tenant_id, category=None, product_type=None):
     return [decode_row(row) for row in rows if is_effective(row, day)]
 
 
+def visible_active_chunks(tenant_id, category=None, product_type=None):
+    """Join through the owning document, never trust a chunk's own visibility."""
+    sql = """SELECT k.id,k.tenant_id,k.document_key,k.category,k.product_type,k.title,
+        k.version,k.status,k.effective_from,k.keywords_json,k.source_name,k.content_sha256,
+        ch.id AS chunk_id,ch.chunk_index,ch.start_offset,ch.end_offset,ch.content,
+        ch.content_sha256 AS chunk_sha256,ch.algorithm_version
+        FROM knowledge_chunks ch JOIN knowledge k ON k.id=ch.knowledge_id
+        WHERE k.tenant_id=? AND k.status='active'"""
+    args = [tenant_id]
+    if category:
+        sql += " AND k.category=?"
+        args.append(category)
+    if product_type:
+        sql += " AND k.product_type IN (?, 'all')"
+        args.append(product_type)
+    with connect() as conn:
+        rows = conn.execute(sql + " ORDER BY k.effective_from DESC,k.id,ch.chunk_index",args).fetchall()
+    day = today_utc()
+    return [decode_row(row) for row in rows if is_effective(row,day)]
+
+
+def list_chunks(ctx, row_id):
+    require_read(ctx)
+    with connect() as conn:
+        # A consistent snapshot for visibility and the associated chunk rows.
+        conn.execute("BEGIN")
+        row = conn.execute(DOCUMENT_SELECT + " WHERE id=? AND tenant_id=?", (row_id,ctx.tenant_id)).fetchone()
+        if row is None or (ctx.role not in READ_ALL_ROLES and
+                           (row["status"] != "active" or not is_effective(row))):
+            raise LookupError("KNOWLEDGE_NOT_FOUND")
+        items = read_chunks(conn,row_id)
+        return {"knowledge_id":row_id,"version":row["version"],"chunk_count":len(items),"items":items}
+
+
+def reindex_document(ctx, row_id, reason):
+    require_admin(ctx)
+    with connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT * FROM knowledge WHERE id=? AND tenant_id=?",(row_id,ctx.tenant_id)).fetchone()
+        if row is None:
+            raise LookupError("KNOWLEDGE_NOT_FOUND")
+        result = sync_chunks(conn,row_id,row["content"])
+        if result["changed"]:
+            _audit(conn,ctx,"knowledge_chunks_reindexed",{
+                "knowledge_id":row_id,"document_key":row["document_key"],"version":row["version"],
+                "reason":reason,"chunk_count":result["chunk_count"],
+            })
+        return {"knowledge_id":row_id,**result}
+
+
 def list_documents(ctx, status=None, category=None, document_key=None, limit=100, offset=0):
     require_read(ctx)
     if ctx.role not in READ_ALL_ROLES:
@@ -69,7 +124,7 @@ def list_documents(ctx, status=None, category=None, document_key=None, limit=100
         if document_key:
             rows = [row for row in rows if row["document_key"] == document_key]
         return rows[offset:offset + limit]
-    sql = "SELECT * FROM knowledge WHERE tenant_id=?"
+    sql = DOCUMENT_SELECT + " WHERE tenant_id=?"
     args = [ctx.tenant_id]
     for column,value in (("status", status), ("category", category), ("document_key", document_key)):
         if value is not None:
@@ -107,11 +162,12 @@ def create_draft(ctx, data):
             (row_id,ctx.tenant_id,data.document_key,data.category,data.product_type,data.title,data.version,
              data.effective_from.isoformat(),data.content,dumps(data.keywords),data.source_name,digest),
         )
+        index_result = sync_chunks(conn,row_id,data.content)
         _audit(conn,ctx,"knowledge_draft_created",{
             "knowledge_id":row_id,"document_key":data.document_key,"version":data.version,"content_sha256":digest,
-            "source_name":data.source_name,
+            "source_name":data.source_name,"chunk_count":index_result["chunk_count"],
         })
-        return decode_row(conn.execute("SELECT * FROM knowledge WHERE id=?", (row_id,)).fetchone())
+        return decode_row(conn.execute(DOCUMENT_SELECT + " WHERE id=?", (row_id,)).fetchone())
 
 
 def change_status(ctx, row_id, expected_status, target, reason):
@@ -129,6 +185,9 @@ def change_status(ctx, row_id, expected_status, target, reason):
         if target == "active":
             if not is_effective(row):
                 raise KnowledgeConflict("KNOWLEDGE_NOT_EFFECTIVE_YET")
+            expected = make_chunks(row_id,row["content"])
+            if not expected or read_chunks(conn,row_id) != expected:
+                raise KnowledgeConflict("KNOWLEDGE_CHUNKS_NOT_READY")
             previous = conn.execute(
                 """SELECT id,effective_from FROM knowledge WHERE tenant_id=? AND document_key=? AND status='active' AND id<>?""",
                  (ctx.tenant_id,row["document_key"],row_id),
@@ -146,5 +205,5 @@ def change_status(ctx, row_id, expected_status, target, reason):
             "from_status":expected_status,"to_status":target,"reason":reason,"retired_ids":retired,
             "content_sha256":row["content_sha256"],
         })
-        return {"document":decode_row(conn.execute("SELECT * FROM knowledge WHERE id=?",(row_id,)).fetchone()),
+        return {"document":decode_row(conn.execute(DOCUMENT_SELECT + " WHERE id=?",(row_id,)).fetchone()),
                 "retired_ids":retired}

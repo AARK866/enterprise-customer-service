@@ -7,13 +7,15 @@ type Status = 'draft' | 'active' | 'inactive';
 type Document = {
   id: string; document_key: string; title: string; category: string; product_type: string;
   version: string; status: Status; effective_from: string; content: string; keywords: string[];
-  source_name: string | null; content_sha256: string;
+  source_name: string | null; content_sha256: string; chunk_count: number;
 };
 type ImportForm = {
   document_key: string; title: string; category: string; product_type: string; version: string;
   effective_from: string; content: string; keywords_text?: string; source_name?: string;
 };
-type SearchResult = Document & { bm25_score: number; vector_score: number; rrf_score: number; rerank_score: number };
+type Chunk = {id:string;knowledge_id:string;chunk_index:number;start_offset:number;end_offset:number;
+  content:string;content_sha256:string;algorithm_version:string};
+type SearchResult = Omit<Document,'chunk_count'> & {chunk_id:string;chunk_index:number;start_offset:number;end_offset:number; bm25_score: number; vector_score: number; rrf_score: number; rerank_score: number };
 const roles: Record<Role,{id:string; name:string}> = {
   admin:{id:'knowledge-admin-demo',name:'知识库管理员'},
   agent:{id:'support-agent',name:'客服（只读）'},
@@ -31,6 +33,7 @@ const errorText = (error:any) => {
     KNOWLEDGE_NOT_EFFECTIVE_YET:'尚未到生效日期，不能发布。',
     KNOWLEDGE_STATUS_CONFLICT:'状态已改变，请刷新后重试。',
     KNOWLEDGE_OLDER_EFFECTIVE_DATE:'不能用更早生效的版本覆盖当前有效版本。',
+    KNOWLEDGE_CHUNKS_NOT_READY:'切片不完整，请先重建切片。',
     KNOWLEDGE_ADMIN_REQUIRED:'当前角色没有管理权限。',
   };
   return typeof detail==='string' ? (labels[detail]||detail) : '操作失败，请检查输入或服务状态。';
@@ -50,6 +53,13 @@ export default function Knowledge() {
   const [saving,setSaving]=useState(false);
   const [transition,setTransition]=useState<{row:Document;status:Status}|null>(null);
   const [reason,setReason]=useState('');
+  const [chunkDoc,setChunkDoc]=useState<Document|null>(null);
+  const [chunks,setChunks]=useState<Chunk[]>([]);
+  const [chunkLoading,setChunkLoading]=useState(false);
+  const [chunkError,setChunkError]=useState('');
+  const [chunkReason,setChunkReason]=useState('');
+  const [chunkRevision,setChunkRevision]=useState(0);
+  const [reindexing,setReindexing]=useState(false);
   const [query,setQuery]=useState('电子发票怎么开？');
   const [searchCategory,setSearchCategory]=useState('');
   const [productType,setProductType]=useState('');
@@ -72,6 +82,34 @@ export default function Knowledge() {
   },[role,identity.id,status,page,revision]);
 
   useEffect(()=>()=>{searchAbort.current?.abort();searchGeneration.current++;},[]);
+
+  useEffect(()=>{
+    if(!chunkDoc)return;
+    const controller=new AbortController();
+    setChunkLoading(true);setChunks([]);setChunkError('');
+    api.get<{items:Chunk[]}>(`/knowledge/${encodeURIComponent(chunkDoc.id)}/chunks`,
+      {headers:headers(identity.id,role),signal:controller.signal})
+      .then(r=>{if(!controller.signal.aborted)setChunks(r.data.items);})
+      .catch(e=>{if(!controller.signal.aborted)setChunkError(errorText(e));})
+      .finally(()=>{if(!controller.signal.aborted)setChunkLoading(false);});
+    return ()=>controller.abort();
+  },[chunkDoc,role,identity.id,chunkRevision]);
+
+  function openChunks(row:Document){
+    setChunks([]);setChunkError('');setChunkLoading(true);setChunkReason('');setChunkDoc(row);
+  }
+
+  async function reindex(){
+    if(!chunkDoc||role!=='admin'||!chunkReason.trim()||reindexing)return;
+    setReindexing(true);
+    try{
+      const r=await api.post(`/knowledge/${encodeURIComponent(chunkDoc.id)}/reindex`,
+        {reason:chunkReason.trim()},{headers:headers(identity.id,role)});
+      message.success(r.data.changed?`已重建 ${r.data.chunk_count} 个切片`:'切片已完整，无需重复重建');
+      setChunkReason('');setChunkRevision(v=>v+1);setRevision(v=>v+1);invalidateSearch();
+    }catch(e:any){message.error(errorText(e));}
+    finally{setReindexing(false);}
+  }
 
   function invalidateSearch(){
     searchGeneration.current++;searchAbort.current?.abort();setResults(null);setSearching(false);
@@ -152,19 +190,19 @@ export default function Knowledge() {
     <Space wrap style={{width:'100%',justifyContent:'space-between'}}>
       <Typography.Title level={3} style={{margin:0}}>Knowledge Center / 知识库</Typography.Title>
       <Space>
-        <Select<Role> value={role} style={{width:180}} disabled={saving||importOpen||!!transition}
+        <Select<Role> value={role} style={{width:180}} disabled={saving||importOpen||!!transition||!!chunkDoc}
           options={Object.entries(roles).map(([value,x])=>({value:value as Role,label:x.name}))}
           onChange={value=>{invalidateSearch();setRows([]);setRole(value);setStatus(undefined);setPage(0);}}/>
         <Button onClick={()=>setRevision(v=>v+1)} loading={loading}>刷新</Button>
         {role==='admin'&&<Button type="primary" disabled={loading} onClick={()=>openImport()}>导入知识</Button>}
       </Space>
     </Space>
-    <Alert type="info" showIcon message="演示权限：管理员可以导入、发布、停用；客服可看版本历史，客户只看已发布且生效的内容。文档按租户隔离。"/>
+    <Alert type="info" showIcon message="演示权限：管理员可以导入、发布、停用和重建切片；客服可看版本历史，客户只看已发布且生效的内容。文档按租户隔离。"/>
     {error&&<Alert type="error" message={error} showIcon/>}
     <Card title="知识版本" extra={role!=='customer'&&<Select<Status> value={status} allowClear placeholder="全部状态" style={{width:130}}
       options={(['draft','active','inactive'] as Status[]).map(value=>({value,label:statusLabels[value]}))}
       onChange={value=>{setStatus(value);setPage(0);}}/>}>
-      <Table<Document> rowKey="id" loading={loading} dataSource={rows} pagination={false} scroll={{x:1050}}
+      <Table<Document> rowKey="id" loading={loading} dataSource={rows} pagination={false} scroll={{x:1250}}
         expandable={{expandedRowRender:r=><Space direction="vertical" style={{width:'100%'}}>
           <Typography.Text>文档标识：{r.document_key} · 来源：{r.source_name||'文本录入'}</Typography.Text>
           <Typography.Text>关键词：{r.keywords.join('、')||'—'}</Typography.Text>
@@ -176,6 +214,8 @@ export default function Knowledge() {
           {title:'分类',dataIndex:'category'},{title:'产品',dataIndex:'product_type'},
           {title:'版本',dataIndex:'version'},{title:'状态',dataIndex:'status',render:(v:Status)=><Tag color={statusColors[v]}>{statusLabels[v]||v}</Tag>},
           {title:'生效日期（UTC）',dataIndex:'effective_from'},
+          {title:'切片',dataIndex:'chunk_count',width:115,render:(n:number,r:Document)=>
+            <Button size="small" onClick={()=>openChunks(r)}>查看（{n}）</Button>},
           ...(role==='admin'?[{title:'操作',width:220,render:(_:unknown,r:Document)=><Space wrap>
             {r.status==='draft'&&<Button size="small" type="primary" onClick={()=>requestStatus(r,'active')}>发布</Button>}
             {r.status!=='inactive'&&<Button size="small" danger onClick={()=>requestStatus(r,'inactive')}>停用</Button>}
@@ -188,7 +228,7 @@ export default function Knowledge() {
         <Button disabled={rows.length<size||loading} onClick={()=>setPage(p=>p+1)}>下一页</Button>
       </Space>
     </Card>
-    <Card title="检索预览">
+    <Card title="段落级检索预览">
       <Space direction="vertical" style={{width:'100%'}}>
         <Input.Search value={query} onChange={e=>setQuery(e.target.value)} enterButton="检索" onSearch={()=>void search()}
           placeholder="输入客户问题" loading={searching} maxLength={2000}/>
@@ -197,13 +237,37 @@ export default function Knowledge() {
           <Input value={productType} onChange={e=>setProductType(e.target.value)} placeholder="产品（可选，如 electronics）"/>
         </Space>
         {results?.length===0&&<Alert type="warning" message="未找到匹配且有效的知识。"/>}
-        {results?.map(r=><Card size="small" key={r.id} title={r.title}>
-          <Space wrap><Tag color="green">{r.version}</Tag><Tag>{r.category}</Tag>
-            <Typography.Text type="secondary">融合排序分数 {r.rerank_score.toFixed(4)}</Typography.Text></Space>
+        {results?.map(r=><Card size="small" key={r.chunk_id} title={r.title}>
+          <Space wrap><Tag color="green">{r.version}</Tag><Tag>{r.category}</Tag><Tag color="blue">Chunk {r.chunk_index+1}</Tag>
+            <Typography.Text type="secondary">融合排序分数 {r.rerank_score.toFixed(4)} · 字符 [{r.start_offset}, {r.end_offset})</Typography.Text></Space>
           <div style={{whiteSpace:'pre-wrap',overflowWrap:'anywhere',maxHeight:250,overflow:'auto',marginTop:8}}>{r.content}</div>
         </Card>)}
       </Space>
     </Card>
+    <Modal title={chunkDoc?`文档切片 · ${chunkDoc.title} · ${chunkDoc.version}`:'文档切片'}
+      open={!!chunkDoc} width={850} footer={<Button disabled={reindexing} onClick={()=>setChunkDoc(null)}>关闭</Button>}
+      onCancel={()=>{if(!reindexing)setChunkDoc(null);}}>
+      <Space direction="vertical" style={{width:'100%'}}>
+        <Typography.Text type="secondary">每段最多 500 个 Unicode 字符，相邻段重叠 80 个字符；位置从 0 开始，结束位置不包含。</Typography.Text>
+        {chunkError&&<Alert type="error" showIcon message={chunkError}/>}
+        {role==='admin'&&<Space.Compact style={{width:'100%'}}>
+          <Input placeholder="填写重建原因" maxLength={500} value={chunkReason}
+            onChange={e=>setChunkReason(e.target.value)} disabled={reindexing}/>
+          <Button loading={reindexing} disabled={!chunkReason.trim()||chunkLoading} onClick={()=>void reindex()}>重建切片</Button>
+        </Space.Compact>}
+        <Table<Chunk> rowKey="id" loading={chunkLoading||reindexing} size="small" dataSource={chunks}
+          pagination={{pageSize:8,showSizeChanger:false}} columns={[
+            {title:'编号',dataIndex:'chunk_index',width:75,render:(n:number)=>n+1},
+            {title:'字符范围',width:120,render:(_:unknown,r:Chunk)=>`[${r.start_offset}, ${r.end_offset})`},
+            {title:'正文',dataIndex:'content',render:(v:string)=>
+              <div style={{whiteSpace:'pre-wrap',overflowWrap:'anywhere',maxHeight:160,overflow:'auto'}}>{v}</div>},
+          ]} expandable={{expandedRowRender:r=><Space direction="vertical" style={{width:'100%',overflowWrap:'anywhere'}}>
+            <Typography.Text>Chunk ID: {r.id}</Typography.Text>
+            <Typography.Text>算法: {r.algorithm_version}</Typography.Text>
+            <Typography.Text type="secondary">SHA-256: {r.content_sha256}</Typography.Text>
+          </Space>}}/>
+      </Space>
+    </Modal>
     <Modal title="导入知识草稿" forceRender open={importOpen} width={720} onCancel={()=>{if(!saving&&!reading)setImportOpen(false);}}
       onOk={()=>form.submit()} confirmLoading={saving} okButtonProps={{disabled:reading}}>
       <Form form={form} layout="vertical" onFinish={submit} disabled={saving||reading}>

@@ -175,7 +175,8 @@ def test_tenant_isolation_for_read_write_and_faq(client):
 def test_faq_invoice_and_no_evidence_fallback(client):
     faq=client.post("/api/v1/chat",headers=h(),json={"message":"电子发票怎么开？"}).json()
     assert faq["citations"]==[{"id":"KB-INVOICE-V1","document_key":"electronic-invoice-guide",
-        "title":"电子发票开具说明","version":"2026-v1","effective_from":"2026-01-01"}]
+        "title":"电子发票开具说明","version":"2026-v1","effective_from":"2026-01-01",
+        "chunk_id":"KB-INVOICE-V1:chunk:0000","chunk_index":0,"start_offset":0,"end_offset":len(faq["answer"])}]
     assert "税号" in faq["answer"]
     empty=client.post("/api/v1/chat",headers=h(tenant="NO-DOCS"),json={"message":"怎么开发票？"}).json()
     assert empty["citations"]==[] and "没有足够依据" in empty["answer"]

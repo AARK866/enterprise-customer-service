@@ -2,7 +2,7 @@
 import math
 import re
 from collections import Counter
-from app.services.knowledge_service import visible_active_documents
+from app.services.knowledge_service import visible_active_chunks
 
 
 def _tokens(text):
@@ -30,14 +30,14 @@ def _vectorish(query,text):
 
 
 def retrieve(query, category=None, product_type=None, top_n=5, *, tenant_id="TENANT-DEMO"):
-    rows=visible_active_documents(tenant_id, category, product_type)
+    rows=visible_active_chunks(tenant_id, category, product_type)
     filtered=[]
     for r in rows:
-        text=(r['title'] or '')+' '+(r['content'] or '')+' '+' '.join(r['keywords'])
+        text=r['content']  # Match body evidence, not just document metadata.
         lexical=_lexical(query,text)
         overlap=_vectorish(query,text)
         if not lexical and not overlap:
-            continue  # RRF must not turn unrelated zero-score documents into evidence.
+            continue  # RRF must not turn unrelated zero-score chunks into evidence.
         r['bm25_score']=round(lexical,4)
         r['vector_score']=round(overlap,4)
         filtered.append(r)
@@ -46,8 +46,8 @@ def retrieve(query, category=None, product_type=None, top_n=5, *, tenant_id="TEN
     rrf={}; byid={}
     for ranker in (a,b):
         for rank,row in enumerate(ranker,1):
-            rrf[row['id']]=rrf.get(row['id'],0)+1/(60+rank)
-            byid[row['id']]=row
+            rrf[row['chunk_id']]=rrf.get(row['chunk_id'],0)+1/(60+rank)
+            byid[row['chunk_id']]=row
     out=[]
     for k,v in sorted(rrf.items(),key=lambda x:x[1],reverse=True):
         row=byid[k]
