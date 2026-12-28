@@ -7,7 +7,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field, field_validator
 
 from app.core.security import SecurityContext, get_security_context
-from app.rag.hybrid import retrieve
+from app.rag.hybrid import Mode, retrieve
 from app.services import knowledge_service as service
 
 router=APIRouter()
@@ -94,9 +94,10 @@ def list_knowledge(status: Status | None=None, category: Slug | None=None,
 @router.get("/knowledge/search")
 def search_knowledge(q: str=Query(min_length=1,max_length=2000), category: Slug | None=None,
                      product_type: Slug | None=None, top_n: int=Query(5,ge=1,le=20),
+                     mode: Mode="hybrid",
                      ctx: SecurityContext=Depends(get_security_context)):
     _run(service.require_read,ctx)
-    return {"items":retrieve(q,category,product_type,top_n,tenant_id=ctx.tenant_id)}
+    return {"items":retrieve(q,category,product_type,top_n,tenant_id=ctx.tenant_id,mode=mode)}
 
 
 @router.post("/knowledge",status_code=201)

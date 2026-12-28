@@ -196,3 +196,12 @@ git push origin main
 - 检索改为 Chunk 级匹配，FAQ 返回命中片段及文档版本、Chunk ID 和字符范围；工作流继续使用当前任务租户的有效知识。
 - Knowledge Center 显示切片数量、正文、偏移和哈希；管理员可填写原因重建索引，重复重建无副作用。
 - 无新增依赖，无需重新 seed。仍是本地轻量词项/Jaccard 检索，非真实 BM25 或 Embedding。详见 `docs/day12.md`。
+
+## Day 13：BM25 检索算法与混合检索优化
+
+- 使用真实 BM25（k1=1.5，b=0.75，正 IDF）计算片段词频、切片频率、平均长度和相关性；统计范围仅限当前租户及当前筛选后的有效切片。
+- 中文采用重叠二元词项和小型业务短语词表，NFKC/casefold 统一全角、大小写；去除部分常见问候词。
+- 使用稀疏 TF-IDF 余弦相似度替换原 Jaccard 近似，与 BM25 通过 RRF（k=60）融合；支持 hybrid、bm25、tfidf 三种预览排序方式。无正文词项匹配则不返回证据。
+- Knowledge Center 展示两路得分与名次、RRF、命中词及 BM25 词频/IDF 贡献。FAQ / 工作流默认走混合检索，引用与文档权限保持不变。
+- 新增独立固定语料检索评估：`python -m app.eval.rag_eval --top-k 3`（backend 目录），对比 Hit@K、Recall@K、Precision@K、MRR@K、无答案拒答准确率。
+- 无新增依赖、数据库迁移或重新 seed；TF-IDF 是稀疏词项向量，不是真实语义 Embedding。详见 `docs/day13.md`。

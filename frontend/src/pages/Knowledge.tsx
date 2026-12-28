@@ -15,7 +15,15 @@ type ImportForm = {
 };
 type Chunk = {id:string;knowledge_id:string;chunk_index:number;start_offset:number;end_offset:number;
   content:string;content_sha256:string;algorithm_version:string};
-type SearchResult = Omit<Document,'chunk_count'> & {chunk_id:string;chunk_index:number;start_offset:number;end_offset:number; bm25_score: number; vector_score: number; rrf_score: number; rerank_score: number };
+type SearchMode = 'hybrid' | 'bm25' | 'tfidf';
+type TermDetail = {term:string;tf:number;df:number;idf:number;bm25_contribution:number};
+type SearchResult = Omit<Document,'chunk_count'> & {
+  chunk_id:string;chunk_index:number;start_offset:number;end_offset:number;
+  bm25_score:number;tfidf_score:number;rrf_score:number;rerank_score:number;
+  bm25_rank:number;tfidf_rank:number;ranking_mode:SearchMode;corpus_size:number;
+  avg_chunk_tokens:number;matched_term_count:number;matched_terms:string[];term_details:TermDetail[];
+};
+const searchModes:Record<SearchMode,string>={hybrid:'混合 RRF',bm25:'BM25',tfidf:'TF-IDF 余弦'};
 const roles: Record<Role,{id:string; name:string}> = {
   admin:{id:'knowledge-admin-demo',name:'知识库管理员'},
   agent:{id:'support-agent',name:'客服（只读）'},
@@ -61,6 +69,7 @@ export default function Knowledge() {
   const [chunkRevision,setChunkRevision]=useState(0);
   const [reindexing,setReindexing]=useState(false);
   const [query,setQuery]=useState('电子发票怎么开？');
+  const [searchMode,setSearchMode]=useState<SearchMode>('hybrid');
   const [searchCategory,setSearchCategory]=useState('');
   const [productType,setProductType]=useState('');
   const [results,setResults]=useState<SearchResult[]|null>(null);
@@ -179,7 +188,7 @@ export default function Knowledge() {
     try{
       const r=await api.get<{items:SearchResult[]}>('/knowledge/search',{
         headers:headers(identity.id,role),signal:controller.signal,
-        params:{q:query.trim(),category:searchCategory.trim()||undefined,product_type:productType.trim()||undefined,top_n:5},
+        params:{q:query.trim(),category:searchCategory.trim()||undefined,product_type:productType.trim()||undefined,top_n:5,mode:searchMode},
       });
       if(generation===searchGeneration.current)setResults(r.data.items);
     }catch(e:any){if(generation===searchGeneration.current)message.error(errorText(e));}
@@ -228,19 +237,47 @@ export default function Knowledge() {
         <Button disabled={rows.length<size||loading} onClick={()=>setPage(p=>p+1)}>下一页</Button>
       </Space>
     </Card>
-    <Card title="段落级检索预览">
+    <Card title="段落级混合检索">
       <Space direction="vertical" style={{width:'100%'}}>
-        <Input.Search value={query} onChange={e=>setQuery(e.target.value)} enterButton="检索" onSearch={()=>void search()}
+        <Input.Search value={query} onChange={e=>{setQuery(e.target.value);invalidateSearch();}} enterButton="检索" onSearch={()=>void search()}
           placeholder="输入客户问题" loading={searching} maxLength={2000}/>
         <Space wrap>
-          <Input value={searchCategory} onChange={e=>setSearchCategory(e.target.value)} placeholder="分类（可选，如 invoice）"/>
-          <Input value={productType} onChange={e=>setProductType(e.target.value)} placeholder="产品（可选，如 electronics）"/>
+          <Input value={searchCategory} onChange={e=>{setSearchCategory(e.target.value);invalidateSearch();}} placeholder="分类（可选，如 invoice）"/>
+          <Input value={productType} onChange={e=>{setProductType(e.target.value);invalidateSearch();}} placeholder="产品（可选，如 electronics）"/>
+          <Select<SearchMode> value={searchMode} style={{width:155}} aria-label="检索排序模式"
+            options={Object.entries(searchModes).map(([value,label])=>({value:value as SearchMode,label}))}
+            onChange={value=>{setSearchMode(value);invalidateSearch();}}/>
         </Space>
         {results?.length===0&&<Alert type="warning" message="未找到匹配且有效的知识。"/>}
-        {results?.map(r=><Card size="small" key={r.chunk_id} title={r.title}>
+        {results&&results.length>0&&<Typography.Text type="secondary">
+          评分语料：{results[0].corpus_size} 个有效切片 · 当前排序：{searchModes[results[0].ranking_mode]}
+        </Typography.Text>}
+        {results?.map((r,i)=><Card size="small" key={r.chunk_id} title={`#${i+1} ${r.title}`}>
           <Space wrap><Tag color="green">{r.version}</Tag><Tag>{r.category}</Tag><Tag color="blue">Chunk {r.chunk_index+1}</Tag>
-            <Typography.Text type="secondary">融合排序分数 {r.rerank_score.toFixed(4)} · 字符 [{r.start_offset}, {r.end_offset})</Typography.Text></Space>
-          <div style={{whiteSpace:'pre-wrap',overflowWrap:'anywhere',maxHeight:250,overflow:'auto',marginTop:8}}>{r.content}</div>
+            <Typography.Text type="secondary">字符 [{r.start_offset}, {r.end_offset})</Typography.Text></Space>
+          <Space wrap size={16} style={{display:'flex',marginTop:12}}>
+            <Typography.Text>BM25 <strong>{r.bm25_score.toFixed(4)}</strong>（#{r.bm25_rank}）</Typography.Text>
+            <Typography.Text>TF-IDF 余弦 <strong>{r.tfidf_score.toFixed(4)}</strong>（#{r.tfidf_rank}）</Typography.Text>
+            <Typography.Text>RRF <strong>{r.rrf_score.toFixed(6)}</strong></Typography.Text>
+          </Space>
+          <Space wrap style={{display:'flex',marginTop:8}}>
+            <Typography.Text type="secondary">命中词（{r.matched_term_count}）</Typography.Text>
+            {r.matched_terms.map(term=><Tag key={term}>{term}</Tag>)}
+            {r.matched_term_count>r.matched_terms.length&&<Typography.Text type="secondary">仅显示贡献最大的 20 项</Typography.Text>}
+          </Space>
+          <div style={{whiteSpace:'pre-wrap',overflowWrap:'anywhere',maxHeight:250,overflow:'auto',marginTop:12}}>{r.content}</div>
+          <details style={{marginTop:12}}>
+            <summary style={{cursor:'pointer'}}>BM25 得分解释</summary>
+            <Typography.Text type="secondary">平均每个切片 {r.avg_chunk_tokens.toFixed(1)} 个词项；TF-IDF 为本地稀疏词项向量，非 Embedding。</Typography.Text>
+            <Table<TermDetail> style={{marginTop:8}} rowKey="term" dataSource={r.term_details} size="small" pagination={false}
+              columns={[
+                {title:'命中词',dataIndex:'term'},
+                {title:'词频 TF',dataIndex:'tf'},
+                {title:'切片频率 DF',dataIndex:'df'},
+                {title:'IDF',dataIndex:'idf',render:(v:number)=>v.toFixed(4)},
+                {title:'BM25 贡献',dataIndex:'bm25_contribution',render:(v:number)=>v.toFixed(4)},
+              ]}/>
+          </details>
         </Card>)}
       </Space>
     </Card>
