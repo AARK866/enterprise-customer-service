@@ -23,14 +23,16 @@ def cached_vectors(conn,tenant_id,rows,profile):
     wanted = {_chunk_id(row):row for row in rows}
     found = {}
     ids = list(wanted)
+    profile_key=profile.key
     for i in range(0,len(ids),200):
         batch=ids[i:i+200]
         marks=",".join("?" for _ in batch)
-        records=conn.execute(f"""SELECT e.* FROM knowledge_embeddings e
+        records=conn.execute(f"""SELECT e.chunk_id,e.chunk_sha256,e.dimensions,e.vector_json FROM knowledge_embeddings e
             JOIN knowledge_chunks c ON c.id=e.chunk_id
             JOIN knowledge k ON k.id=c.knowledge_id
-            WHERE k.tenant_id=? AND e.profile_key=? AND e.chunk_id IN ({marks})""",
-            (tenant_id,profile.key,*batch)).fetchall()
+            WHERE k.tenant_id=? AND e.profile_key=? AND e.dimensions=?
+              AND e.chunk_sha256=c.content_sha256 AND e.chunk_id IN ({marks})""",
+            (tenant_id,profile_key,profile.dimensions,*batch))
         for record in records:
             chunk=wanted[record["chunk_id"]]
             digest=_chunk_sha(chunk)

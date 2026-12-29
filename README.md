@@ -213,3 +213,11 @@ git push origin main
 - Knowledge Center 展示向量索引覆盖率、可匹配数、模型及维度，并支持 semantic（向量余弦）和 semantic_hybrid（词项+向量 RRF）。向量不可用时降级为 Day 13 的混合词项检索。FAQ/工作流可用 RAG_DEFAULT_MODE=semantic_hybrid 明确启用。
 - 向量搜索只使用当前租户已发布、已生效且符合过滤范围的有效切片；禁止默认将用户文档发送到外部模型，外部索引构建须管理员明确确认。
 - 新增固定语料模拟向量评估 `python -m app.eval.semantic_eval --top-k 3`。真实模型需要自行配置；无新依赖，自动建表、不重新 seed。详见 `docs/day14.md`。
+
+## Day 15：向量索引优化、RAG 重排序与上下文
+
+- SQLite 向量缓存增加模型 profile/维度/切片 ID 复合索引，SQL 预筛失效哈希和不匹配维度；增强检索使用受限 Top-K 堆筛选候选（仍是精确扫描，不是 ANN）。
+- 在既有五种模式之上新增可选规则重排：结合初检相对分数、查询词覆盖率、语义相似度和完整短语命中；低相关过滤、相同正文去重、高重叠的同版本片段去重。
+- 上下文组装保留文档版本、Chunk ID 及原文偏移；移除相邻片段重复区间，最多 4 个来源、默认 1200 正文字符，超预算跳过整段，不硬截断。
+- 前端检索预览增二次排序开关、候选统计、证据分、排名变化及上下文预览；FAQ/Agent 默认启用增强检索，可通过 RAG_RERANK_ENABLED=false 恢复旧排序。
+- 离线对比脚本 `python -m app.eval.evidence_eval --top-k 3`；无新依赖，启动自动建索引，无须重新 seed。详见 `docs/day15.md`。

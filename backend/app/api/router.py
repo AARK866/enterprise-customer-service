@@ -106,7 +106,7 @@ def _chat(body,ctx,idempotency_key=None):
     if intent=='faq':
         try: require_read(ctx)
         except PermissionError as e: raise HTTPException(403,str(e))
-        retrieval=search_rag(body.message,top_n=1,tenant_id=ctx.tenant_id)
+        retrieval=search_rag(body.message,top_n=1,tenant_id=ctx.tenant_id,rerank=settings.rag_rerank_enabled)
         docs=retrieval["items"]
         answer=docs[0]['content'] if docs else '当前知识库没有足够依据。'
         return {'mode':'direct_rag','intent':intent,'answer':answer,'retrieval':retrieval['retrieval'],'citations':[

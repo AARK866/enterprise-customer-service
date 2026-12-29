@@ -98,10 +98,10 @@ def list_knowledge(status: Status | None=None, category: Slug | None=None,
 @router.get("/knowledge/search")
 def search_knowledge(q: str=Query(min_length=1,max_length=2000), category: Slug | None=None,
                      product_type: Slug | None=None, top_n: int=Query(5,ge=1,le=20),
-                     mode: SearchMode | None=None,
+                     mode: SearchMode | None=None, rerank: bool=False,
                      ctx: SecurityContext=Depends(get_security_context)):
     _run(service.require_read,ctx)
-    return search(q,category,product_type,top_n,tenant_id=ctx.tenant_id,mode=mode)
+    return search(q,category,product_type,top_n,tenant_id=ctx.tenant_id,mode=mode,rerank=rerank)
 
 
 @router.post("/knowledge",status_code=201)

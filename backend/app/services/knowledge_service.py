@@ -72,7 +72,9 @@ def visible_active_chunks(tenant_id, category=None, product_type=None, *, conn=N
         ch.id AS chunk_id,ch.chunk_index,ch.start_offset,ch.end_offset,ch.content,
         ch.content_sha256 AS chunk_sha256,ch.algorithm_version
         FROM knowledge_chunks ch JOIN knowledge k ON k.id=ch.knowledge_id
-        WHERE k.tenant_id=? AND k.status='active'"""
+        WHERE k.tenant_id=? AND k.status='active'
+        AND ch.end_offset<=length(k.content)
+        AND ch.content=substr(k.content,ch.start_offset+1,ch.end_offset-ch.start_offset)"""
     args = [tenant_id]
     if category:
         sql += " AND k.category=?"

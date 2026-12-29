@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Alert, Button, Card, Form, Input, Modal, Select, Space, Table, Tag, Typography, message } from 'antd';
+import { Alert, Button, Card, Form, Input, Modal, Select, Space, Switch, Table, Tag, Typography, message } from 'antd';
 import { api, headers } from '../api/client';
 
 type Role = 'admin' | 'agent' | 'customer';
@@ -19,7 +19,13 @@ type SearchMode = 'hybrid' | 'bm25' | 'tfidf' | 'semantic' | 'semantic_hybrid';
 type EmbeddingStatus = {knowledge_id:string;provider:string;model:string;dimensions:number;chunk_count:number;
   indexed_chunks:number;searchable_chunks:number;status:'disabled'|'missing'|'partial'|'ready';built_chunks?:number};
 type RetrievalMeta = {requested_mode:SearchMode;effective_mode:SearchMode;eligible_chunks:number;indexed_chunks:number|null;searchable_chunks:number|null;
-  provider:string|null;model:string|null;fallback_reason:string|null;min_similarity?:number};
+  provider:string|null;model:string|null;fallback_reason:string|null;min_similarity?:number;
+  rerank_enabled:boolean;candidate_count:number;candidate_limit_per_channel:number|null;
+  filtered_low_relevance:number;deduplicated:number;returned_chunks:number;min_evidence_strength:number|null};
+type ContextFragment = {id:string;document_key:string;title:string;version:string;chunk_id:string;chunk_index:number;
+  start_offset:number;end_offset:number;content:string};
+type EvidenceContext = {items:ContextFragment[];budget_chars:number;used_chars:number;source_chunks:number;
+  fragment_count:number;overlap_removed_chars:number;omitted_chunks:number;budget_skipped_chunks:number;max_source_chunks:number};
 const embeddingStatusLabels:Record<EmbeddingStatus['status'],string>={disabled:'已禁用',missing:'未构建',partial:'部分构建',ready:'已缓存'};
 const fallbackLabels:Record<string,string>={
   EMBEDDING_DISABLED:'向量服务已禁用',EMBEDDING_CONFIG_INVALID:'向量模型配置无效',
@@ -32,6 +38,8 @@ type SearchResult = Omit<Document,'chunk_count'> & {
   bm25_score:number;tfidf_score:number;rrf_score:number;rerank_score:number;
   bm25_rank:number|null;tfidf_rank:number|null;ranking_mode:SearchMode;corpus_size:number;
   semantic_score?:number|null;semantic_rank?:number|null;semantic_rrf_score?:number;
+  evidence_score?:number;evidence_rank?:number;initial_rank?:number;initial_score?:number;
+  query_coverage?:number;phrase_match?:boolean;evidence_strength?:number;
   avg_chunk_tokens:number;matched_term_count:number;matched_terms:string[];term_details:TermDetail[];
 };
 const searchModes:Record<SearchMode,string>={hybrid:'混合 RRF',bm25:'BM25',tfidf:'TF-IDF 余弦',semantic:'语义向量',semantic_hybrid:'词项 + 语义融合'};
@@ -87,6 +95,8 @@ export default function Knowledge() {
   const [embeddingBusy,setEmbeddingBusy]=useState(false);
   const [embeddingReason,setEmbeddingReason]=useState('');
   const [retrievalMeta,setRetrievalMeta]=useState<RetrievalMeta|null>(null);
+  const [evidenceContext,setEvidenceContext]=useState<EvidenceContext|null>(null);
+  const [rerankEnabled,setRerankEnabled]=useState(true);
   const [query,setQuery]=useState('电子发票怎么开？');
   const [searchMode,setSearchMode]=useState<SearchMode>('hybrid');
   const [searchCategory,setSearchCategory]=useState('');
@@ -163,7 +173,7 @@ export default function Knowledge() {
   }
 
   function invalidateSearch(){
-    searchGeneration.current++;searchAbort.current?.abort();setResults(null);setRetrievalMeta(null);setSearching(false);
+    searchGeneration.current++;searchAbort.current?.abort();setResults(null);setRetrievalMeta(null);setEvidenceContext(null);setSearching(false);
   }
 
   function openImport(row?:Document){
@@ -226,13 +236,13 @@ export default function Knowledge() {
     searchAbort.current?.abort();
     const controller=new AbortController();searchAbort.current=controller;
     const generation=++searchGeneration.current;
-    setSearching(true);setResults(null);setRetrievalMeta(null);
+    setSearching(true);setResults(null);setRetrievalMeta(null);setEvidenceContext(null);
     try{
-      const r=await api.get<{items:SearchResult[];retrieval:RetrievalMeta}>('/knowledge/search',{
+      const r=await api.get<{items:SearchResult[];retrieval:RetrievalMeta;context:EvidenceContext}>('/knowledge/search',{
         headers:headers(identity.id,role),signal:controller.signal,
-        params:{q:query.trim(),category:searchCategory.trim()||undefined,product_type:productType.trim()||undefined,top_n:5,mode:searchMode},
+        params:{q:query.trim(),category:searchCategory.trim()||undefined,product_type:productType.trim()||undefined,top_n:5,mode:searchMode,rerank:rerankEnabled},
       });
-      if(generation===searchGeneration.current){setResults(r.data.items);setRetrievalMeta(r.data.retrieval);}
+      if(generation===searchGeneration.current){setResults(r.data.items);setRetrievalMeta(r.data.retrieval);setEvidenceContext(r.data.context);}
     }catch(e:any){if(generation===searchGeneration.current)message.error(errorText(e));}
     finally{if(generation===searchGeneration.current)setSearching(false);}
   }
@@ -289,6 +299,8 @@ export default function Knowledge() {
           <Select<SearchMode> value={searchMode} style={{width:190}} aria-label="检索排序模式"
             options={Object.entries(searchModes).map(([value,label])=>({value:value as SearchMode,label}))}
             onChange={value=>{setSearchMode(value);invalidateSearch();}}/>
+          <Space><Switch checked={rerankEnabled} aria-label="二次排序与证据筛选"
+            onChange={checked=>{setRerankEnabled(checked);invalidateSearch();}}/>二次排序与去重</Space>
         </Space>
         {(searchMode==='semantic'||searchMode==='semantic_hybrid')&&<Typography.Text type="secondary">
           语义模式使用已构建的向量；若配置外部模型，查询文本将发送给该模型服务。
@@ -299,6 +311,15 @@ export default function Knowledge() {
           {retrievalMeta.provider==='mock'?'本地概念模拟（非训练模型）':retrievalMeta.model} · 向量缓存 {retrievalMeta.indexed_chunks}/{retrievalMeta.eligible_chunks} · 可匹配 {retrievalMeta.searchable_chunks} · 相似度阈值 {retrievalMeta.min_similarity}
           {retrievalMeta.indexed_chunks<retrievalMeta.eligible_chunks?' · 部分切片尚无向量':''}
         </Typography.Text>}
+        {retrievalMeta?.rerank_enabled&&<Card size="small" title="证据筛选结果">
+          <Space wrap size={16}>
+            <Typography.Text>候选 <strong>{retrievalMeta.candidate_count}</strong></Typography.Text>
+            <Typography.Text>低相关过滤 <strong>{retrievalMeta.filtered_low_relevance}</strong></Typography.Text>
+            <Typography.Text>去重 <strong>{retrievalMeta.deduplicated}</strong></Typography.Text>
+            <Typography.Text>最终返回 <strong>{retrievalMeta.returned_chunks}</strong></Typography.Text>
+          </Space>
+          <div><Typography.Text type="secondary">每路候选上限 {retrievalMeta.candidate_limit_per_channel} · 最低证据强度 {retrievalMeta.min_evidence_strength}</Typography.Text></div>
+        </Card>}
         {results?.length===0&&<Alert type="warning" message="未找到匹配且有效的知识。"/>}
         {results&&results.length>0&&<Typography.Text type="secondary">
           评分语料：{results[0].corpus_size} 个有效切片 · 当前排序：{searchModes[results[0].ranking_mode]}
@@ -313,6 +334,12 @@ export default function Knowledge() {
             {r.semantic_score!=null&&<Typography.Text>语义余弦 <strong>{r.semantic_score.toFixed(4)}</strong>（#{r.semantic_rank}）</Typography.Text>}
             {r.semantic_rrf_score!=null&&<Typography.Text>双路融合 RRF <strong>{r.semantic_rrf_score.toFixed(6)}</strong></Typography.Text>}
           </Space>
+          {r.evidence_score!=null&&<Space wrap size={16} style={{display:'flex',marginTop:8}}>
+            <Tag color="geekblue">证据分 {r.evidence_score.toFixed(4)}</Tag>
+            <Typography.Text>初检 #{r.initial_rank} → 最终 #{r.evidence_rank}</Typography.Text>
+            <Typography.Text>词覆盖率 {((r.query_coverage??0)*100).toFixed(1)}%</Typography.Text>
+            {r.phrase_match&&<Tag color="green">完整短语命中</Tag>}
+          </Space>}
           <Space wrap style={{display:'flex',marginTop:8}}>
             <Typography.Text type="secondary">命中词（{r.matched_term_count}）</Typography.Text>
             {r.matched_terms.map(term=><Tag key={term}>{term}</Tag>)}
@@ -332,6 +359,19 @@ export default function Knowledge() {
               ]}/>
           </details>
         </Card>)}
+        {evidenceContext&&<Card size="small" title="Agent 知识上下文预览">
+          <Typography.Text>正文 {evidenceContext.used_chars}/{evidenceContext.budget_chars} 字符 · 来源 {evidenceContext.source_chunks}/{evidenceContext.max_source_chunks} 个 · {evidenceContext.fragment_count} 个片段</Typography.Text>
+          <div><Typography.Text type="secondary">移除重复/重叠 {evidenceContext.overlap_removed_chars} 字符 · 跳过 {evidenceContext.omitted_chunks} 个来源（其中预算不足 {evidenceContext.budget_skipped_chunks} 个）</Typography.Text></div>
+          <details style={{marginTop:12}}>
+            <summary style={{cursor:'pointer'}}>查看实际证据正文与引用</summary>
+            {evidenceContext.items.length===0&&<Typography.Text type="secondary">没有可组装的知识证据。</Typography.Text>}
+            {evidenceContext.items.map(f=><div key={`${f.chunk_id}:${f.start_offset}`} style={{borderTop:'1px solid #eee',padding:'10px 0'}}>
+              <Typography.Text strong>{f.title} · {f.version} · Chunk {f.chunk_index+1}</Typography.Text>
+              <div><Typography.Text type="secondary">字符 [{f.start_offset}, {f.end_offset})</Typography.Text></div>
+              <div style={{whiteSpace:'pre-wrap',overflowWrap:'anywhere'}}>{f.content}</div>
+            </div>)}
+          </details>
+        </Card>}
       </Space>
     </Card>
     <Modal title={chunkDoc?`文档切片 · ${chunkDoc.title} · ${chunkDoc.version}`:'文档切片'}
