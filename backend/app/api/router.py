@@ -7,7 +7,7 @@ from app.core.config import settings
 from app.core.security import SecurityContext,get_security_context
 from app.db.database import fetch_all,fetch_one,execute,loads,dumps,connect
 from app.fixtures.mock_data import MOCK_CASES
-from app.rag.hybrid import retrieve
+from app.rag.semantic_search import search as search_rag
 from app.services.router import route_intent
 from app.services.logistics_service import lookup_logistics, handle_logistics_query
 from app.services.order_query import query_order
@@ -106,9 +106,10 @@ def _chat(body,ctx,idempotency_key=None):
     if intent=='faq':
         try: require_read(ctx)
         except PermissionError as e: raise HTTPException(403,str(e))
-        docs=retrieve(body.message,top_n=1,tenant_id=ctx.tenant_id)
+        retrieval=search_rag(body.message,top_n=1,tenant_id=ctx.tenant_id)
+        docs=retrieval["items"]
         answer=docs[0]['content'] if docs else '当前知识库没有足够依据。'
-        return {'mode':'direct_rag','intent':intent,'answer':answer,'citations':[
+        return {'mode':'direct_rag','intent':intent,'answer':answer,'retrieval':retrieval['retrieval'],'citations':[
             {key:x[key] for key in ('id','document_key','title','version','effective_from','chunk_id','chunk_index','start_offset','end_offset')} for x in docs]}
     if intent=='chat': return {'mode':'chat','intent':intent,'answer':'你好，我可以帮你查询订单、物流、退款政策或创建售后工单。'}
     if not oid: raise HTTPException(400,'请提供订单号，例如 O10001')

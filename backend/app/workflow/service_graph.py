@@ -3,7 +3,7 @@ from app.core.config import settings
 from app.core.security import SecurityContext
 from app.db.database import execute,fetch_all,fetch_one,dumps,loads,connect
 from app.llm.deepseek import client
-from app.rag.hybrid import retrieve
+from app.rag.semantic_search import search as search_rag
 from app.services.refund_service import assess_refund, submit_checked_refund
 from app.services.approval_service import verified_approval_chain
 from app.services.complaint_service import assess_complaint, create_or_escalate_complaint
@@ -12,7 +12,7 @@ from app.services.tasking import emit_event,trace_step,update_task,new_id
 
 class ServiceState(TypedDict,total=False):
     task_id:str; trace_id:str; tenant_id:str; user_id:str; role:str; intent:str; message:str; order_id:str
-    customer:dict; order:dict; logistics:dict; knowledge:list[dict]; refunds:list[dict]; assessment:dict; eligibility:dict; risk:dict; approval_chain:list[str]; ticket:dict; refund:dict; answer:str
+    customer:dict; order:dict; logistics:dict; knowledge:list[dict]; retrieval:dict; refunds:list[dict]; assessment:dict; eligibility:dict; risk:dict; approval_chain:list[str]; ticket:dict; refund:dict; answer:str
     complaint_assessment:dict; complaint_action:str
 
 def ctx(s): return SecurityContext(s['user_id'],s['tenant_id'],s.get('role','customer'))
@@ -21,7 +21,8 @@ def _node_order(s): return {'order':get_order(s['order_id'],ctx(s))}
 def _node_logistics(s): return {'logistics':get_logistics(s['order_id'],ctx(s)) or {}}
 def _node_knowledge(s):
     category='logistics' if s['intent']=='complaint' else 'refund'
-    return {'knowledge':retrieve(s['message'],category=category,product_type=s.get('order',{}).get('product_type'),top_n=4,tenant_id=s['tenant_id'])}
+    result=search_rag(s['message'],category=category,product_type=s.get('order',{}).get('product_type'),top_n=4,tenant_id=s['tenant_id'])
+    return {'knowledge':result['items'],'retrieval':result['retrieval']}
 def _node_refunds(s): return {'refunds':get_refunds(s['order_id'],ctx(s))}
 def _node_eligibility(s):
     a=assess_refund(s['order_id'],ctx(s))

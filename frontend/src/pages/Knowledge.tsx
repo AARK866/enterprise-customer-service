@@ -15,15 +15,26 @@ type ImportForm = {
 };
 type Chunk = {id:string;knowledge_id:string;chunk_index:number;start_offset:number;end_offset:number;
   content:string;content_sha256:string;algorithm_version:string};
-type SearchMode = 'hybrid' | 'bm25' | 'tfidf';
+type SearchMode = 'hybrid' | 'bm25' | 'tfidf' | 'semantic' | 'semantic_hybrid';
+type EmbeddingStatus = {knowledge_id:string;provider:string;model:string;dimensions:number;chunk_count:number;
+  indexed_chunks:number;searchable_chunks:number;status:'disabled'|'missing'|'partial'|'ready';built_chunks?:number};
+type RetrievalMeta = {requested_mode:SearchMode;effective_mode:SearchMode;eligible_chunks:number;indexed_chunks:number|null;searchable_chunks:number|null;
+  provider:string|null;model:string|null;fallback_reason:string|null;min_similarity?:number};
+const embeddingStatusLabels:Record<EmbeddingStatus['status'],string>={disabled:'已禁用',missing:'未构建',partial:'部分构建',ready:'已缓存'};
+const fallbackLabels:Record<string,string>={
+  EMBEDDING_DISABLED:'向量服务已禁用',EMBEDDING_CONFIG_INVALID:'向量模型配置无效',
+  EMBEDDING_INDEX_MISSING:'没有可用向量缓存',EMBEDDING_QUERY_UNSUPPORTED:'模拟模型未识别查询概念',
+  EMBEDDING_PROVIDER_UNAVAILABLE:'向量服务不可用',EMBEDDING_INVALID_RESPONSE:'向量服务返回数据不合法',
+};
 type TermDetail = {term:string;tf:number;df:number;idf:number;bm25_contribution:number};
 type SearchResult = Omit<Document,'chunk_count'> & {
   chunk_id:string;chunk_index:number;start_offset:number;end_offset:number;
   bm25_score:number;tfidf_score:number;rrf_score:number;rerank_score:number;
-  bm25_rank:number;tfidf_rank:number;ranking_mode:SearchMode;corpus_size:number;
+  bm25_rank:number|null;tfidf_rank:number|null;ranking_mode:SearchMode;corpus_size:number;
+  semantic_score?:number|null;semantic_rank?:number|null;semantic_rrf_score?:number;
   avg_chunk_tokens:number;matched_term_count:number;matched_terms:string[];term_details:TermDetail[];
 };
-const searchModes:Record<SearchMode,string>={hybrid:'混合 RRF',bm25:'BM25',tfidf:'TF-IDF 余弦'};
+const searchModes:Record<SearchMode,string>={hybrid:'混合 RRF',bm25:'BM25',tfidf:'TF-IDF 余弦',semantic:'语义向量',semantic_hybrid:'词项 + 语义融合'};
 const roles: Record<Role,{id:string; name:string}> = {
   admin:{id:'knowledge-admin-demo',name:'知识库管理员'},
   agent:{id:'support-agent',name:'客服（只读）'},
@@ -42,6 +53,9 @@ const errorText = (error:any) => {
     KNOWLEDGE_STATUS_CONFLICT:'状态已改变，请刷新后重试。',
     KNOWLEDGE_OLDER_EFFECTIVE_DATE:'不能用更早生效的版本覆盖当前有效版本。',
     KNOWLEDGE_CHUNKS_NOT_READY:'切片不完整，请先重建切片。',
+    EMBEDDING_SOURCE_CHANGED:'切片构建期间发生变化，请刷新后重试。',
+    EMBEDDING_EXTERNAL_CONFIRMATION_REQUIRED:'请确认允许向配置的模型发送正文。',
+    ...fallbackLabels,
     KNOWLEDGE_ADMIN_REQUIRED:'当前角色没有管理权限。',
   };
   return typeof detail==='string' ? (labels[detail]||detail) : '操作失败，请检查输入或服务状态。';
@@ -68,6 +82,11 @@ export default function Knowledge() {
   const [chunkReason,setChunkReason]=useState('');
   const [chunkRevision,setChunkRevision]=useState(0);
   const [reindexing,setReindexing]=useState(false);
+  const [embeddingInfo,setEmbeddingInfo]=useState<EmbeddingStatus|null>(null);
+  const [embeddingError,setEmbeddingError]=useState('');
+  const [embeddingBusy,setEmbeddingBusy]=useState(false);
+  const [embeddingReason,setEmbeddingReason]=useState('');
+  const [retrievalMeta,setRetrievalMeta]=useState<RetrievalMeta|null>(null);
   const [query,setQuery]=useState('电子发票怎么开？');
   const [searchMode,setSearchMode]=useState<SearchMode>('hybrid');
   const [searchCategory,setSearchCategory]=useState('');
@@ -95,17 +114,21 @@ export default function Knowledge() {
   useEffect(()=>{
     if(!chunkDoc)return;
     const controller=new AbortController();
-    setChunkLoading(true);setChunks([]);setChunkError('');
+    setChunkLoading(true);setChunks([]);setChunkError('');setEmbeddingInfo(null);setEmbeddingError('');
     api.get<{items:Chunk[]}>(`/knowledge/${encodeURIComponent(chunkDoc.id)}/chunks`,
       {headers:headers(identity.id,role),signal:controller.signal})
       .then(r=>{if(!controller.signal.aborted)setChunks(r.data.items);})
       .catch(e=>{if(!controller.signal.aborted)setChunkError(errorText(e));})
       .finally(()=>{if(!controller.signal.aborted)setChunkLoading(false);});
+    api.get<EmbeddingStatus>(`/knowledge/${encodeURIComponent(chunkDoc.id)}/embeddings`,
+      {headers:headers(identity.id,role),signal:controller.signal})
+      .then(r=>{if(!controller.signal.aborted)setEmbeddingInfo(r.data);})
+      .catch(e=>{if(!controller.signal.aborted)setEmbeddingError(errorText(e));});
     return ()=>controller.abort();
   },[chunkDoc,role,identity.id,chunkRevision]);
 
   function openChunks(row:Document){
-    setChunks([]);setChunkError('');setChunkLoading(true);setChunkReason('');setChunkDoc(row);
+    setChunks([]);setChunkError('');setChunkLoading(true);setChunkReason('');setEmbeddingReason('');setEmbeddingInfo(null);setEmbeddingError('');setChunkDoc(row);
   }
 
   async function reindex(){
@@ -120,8 +143,27 @@ export default function Knowledge() {
     finally{setReindexing(false);}
   }
 
+  async function buildEmbeddings(force:boolean,confirmExternal:boolean){
+    if(!chunkDoc||role!=='admin'||!embeddingReason.trim()||embeddingBusy||reindexing)return;
+    setEmbeddingBusy(true);
+    try{
+      const r=await api.post<EmbeddingStatus>(`/knowledge/${encodeURIComponent(chunkDoc.id)}/embeddings`,
+        {reason:embeddingReason.trim(),force,confirm_external:confirmExternal},{headers:headers(identity.id,role)});
+      setEmbeddingInfo(r.data);setEmbeddingReason('');invalidateSearch();
+      message.success(r.data.built_chunks?`已构建 ${r.data.built_chunks} 个向量`:'已有完整的当前模型缓存');
+    }catch(e:any){message.error(errorText(e));}
+    finally{setEmbeddingBusy(false);}
+  }
+
+  function requestEmbedding(force:boolean){
+    if(embeddingInfo?.provider==='openai_compatible'){
+      Modal.confirm({title:'确认构建外部模型向量',content:'将本次待构建切片的正文发送给服务器配置的 Embedding 服务。请确认已获得授权。',
+        okText:'确认构建',cancelText:'取消',onOk:()=>buildEmbeddings(force,true)});
+    }else void buildEmbeddings(force,false);
+  }
+
   function invalidateSearch(){
-    searchGeneration.current++;searchAbort.current?.abort();setResults(null);setSearching(false);
+    searchGeneration.current++;searchAbort.current?.abort();setResults(null);setRetrievalMeta(null);setSearching(false);
   }
 
   function openImport(row?:Document){
@@ -184,13 +226,13 @@ export default function Knowledge() {
     searchAbort.current?.abort();
     const controller=new AbortController();searchAbort.current=controller;
     const generation=++searchGeneration.current;
-    setSearching(true);setResults(null);
+    setSearching(true);setResults(null);setRetrievalMeta(null);
     try{
-      const r=await api.get<{items:SearchResult[]}>('/knowledge/search',{
+      const r=await api.get<{items:SearchResult[];retrieval:RetrievalMeta}>('/knowledge/search',{
         headers:headers(identity.id,role),signal:controller.signal,
         params:{q:query.trim(),category:searchCategory.trim()||undefined,product_type:productType.trim()||undefined,top_n:5,mode:searchMode},
       });
-      if(generation===searchGeneration.current)setResults(r.data.items);
+      if(generation===searchGeneration.current){setResults(r.data.items);setRetrievalMeta(r.data.retrieval);}
     }catch(e:any){if(generation===searchGeneration.current)message.error(errorText(e));}
     finally{if(generation===searchGeneration.current)setSearching(false);}
   }
@@ -206,7 +248,7 @@ export default function Knowledge() {
         {role==='admin'&&<Button type="primary" disabled={loading} onClick={()=>openImport()}>导入知识</Button>}
       </Space>
     </Space>
-    <Alert type="info" showIcon message="演示权限：管理员可以导入、发布、停用和重建切片；客服可看版本历史，客户只看已发布且生效的内容。文档按租户隔离。"/>
+    <Alert type="info" showIcon message="演示权限：管理员可以导入、发布、停用、重建切片和构建向量；客服可看版本历史，客户只看已发布且生效的内容。文档按租户隔离。"/>
     {error&&<Alert type="error" message={error} showIcon/>}
     <Card title="知识版本" extra={role!=='customer'&&<Select<Status> value={status} allowClear placeholder="全部状态" style={{width:130}}
       options={(['draft','active','inactive'] as Status[]).map(value=>({value,label:statusLabels[value]}))}
@@ -244,10 +286,19 @@ export default function Knowledge() {
         <Space wrap>
           <Input value={searchCategory} onChange={e=>{setSearchCategory(e.target.value);invalidateSearch();}} placeholder="分类（可选，如 invoice）"/>
           <Input value={productType} onChange={e=>{setProductType(e.target.value);invalidateSearch();}} placeholder="产品（可选，如 electronics）"/>
-          <Select<SearchMode> value={searchMode} style={{width:155}} aria-label="检索排序模式"
+          <Select<SearchMode> value={searchMode} style={{width:190}} aria-label="检索排序模式"
             options={Object.entries(searchModes).map(([value,label])=>({value:value as SearchMode,label}))}
             onChange={value=>{setSearchMode(value);invalidateSearch();}}/>
         </Space>
+        {(searchMode==='semantic'||searchMode==='semantic_hybrid')&&<Typography.Text type="secondary">
+          语义模式使用已构建的向量；若配置外部模型，查询文本将发送给该模型服务。
+        </Typography.Text>}
+        {retrievalMeta?.fallback_reason&&<Alert type="warning" showIcon
+          message={`${fallbackLabels[retrievalMeta.fallback_reason]||retrievalMeta.fallback_reason}，已降级到 BM25 + TF-IDF。`}/>}
+        {retrievalMeta?.indexed_chunks!=null&&<Typography.Text type="secondary">
+          {retrievalMeta.provider==='mock'?'本地概念模拟（非训练模型）':retrievalMeta.model} · 向量缓存 {retrievalMeta.indexed_chunks}/{retrievalMeta.eligible_chunks} · 可匹配 {retrievalMeta.searchable_chunks} · 相似度阈值 {retrievalMeta.min_similarity}
+          {retrievalMeta.indexed_chunks<retrievalMeta.eligible_chunks?' · 部分切片尚无向量':''}
+        </Typography.Text>}
         {results?.length===0&&<Alert type="warning" message="未找到匹配且有效的知识。"/>}
         {results&&results.length>0&&<Typography.Text type="secondary">
           评分语料：{results[0].corpus_size} 个有效切片 · 当前排序：{searchModes[results[0].ranking_mode]}
@@ -256,9 +307,11 @@ export default function Knowledge() {
           <Space wrap><Tag color="green">{r.version}</Tag><Tag>{r.category}</Tag><Tag color="blue">Chunk {r.chunk_index+1}</Tag>
             <Typography.Text type="secondary">字符 [{r.start_offset}, {r.end_offset})</Typography.Text></Space>
           <Space wrap size={16} style={{display:'flex',marginTop:12}}>
-            <Typography.Text>BM25 <strong>{r.bm25_score.toFixed(4)}</strong>（#{r.bm25_rank}）</Typography.Text>
-            <Typography.Text>TF-IDF 余弦 <strong>{r.tfidf_score.toFixed(4)}</strong>（#{r.tfidf_rank}）</Typography.Text>
-            <Typography.Text>RRF <strong>{r.rrf_score.toFixed(6)}</strong></Typography.Text>
+            <Typography.Text>BM25 <strong>{r.bm25_score.toFixed(4)}</strong>（{r.bm25_rank==null?"—":`#${r.bm25_rank}`}）</Typography.Text>
+            <Typography.Text>TF-IDF 余弦 <strong>{r.tfidf_score.toFixed(4)}</strong>（{r.tfidf_rank==null?"—":`#${r.tfidf_rank}`}）</Typography.Text>
+            <Typography.Text>词项 RRF <strong>{r.rrf_score.toFixed(6)}</strong></Typography.Text>
+            {r.semantic_score!=null&&<Typography.Text>语义余弦 <strong>{r.semantic_score.toFixed(4)}</strong>（#{r.semantic_rank}）</Typography.Text>}
+            {r.semantic_rrf_score!=null&&<Typography.Text>双路融合 RRF <strong>{r.semantic_rrf_score.toFixed(6)}</strong></Typography.Text>}
           </Space>
           <Space wrap style={{display:'flex',marginTop:8}}>
             <Typography.Text type="secondary">命中词（{r.matched_term_count}）</Typography.Text>
@@ -282,16 +335,36 @@ export default function Knowledge() {
       </Space>
     </Card>
     <Modal title={chunkDoc?`文档切片 · ${chunkDoc.title} · ${chunkDoc.version}`:'文档切片'}
-      open={!!chunkDoc} width={850} footer={<Button disabled={reindexing} onClick={()=>setChunkDoc(null)}>关闭</Button>}
-      onCancel={()=>{if(!reindexing)setChunkDoc(null);}}>
+      open={!!chunkDoc} width={850} footer={<Button disabled={reindexing||embeddingBusy} onClick={()=>setChunkDoc(null)}>关闭</Button>}
+      onCancel={()=>{if(!reindexing&&!embeddingBusy)setChunkDoc(null);}}>
       <Space direction="vertical" style={{width:'100%'}}>
         <Typography.Text type="secondary">每段最多 500 个 Unicode 字符，相邻段重叠 80 个字符；位置从 0 开始，结束位置不包含。</Typography.Text>
         {chunkError&&<Alert type="error" showIcon message={chunkError}/>}
         {role==='admin'&&<Space.Compact style={{width:'100%'}}>
           <Input placeholder="填写重建原因" maxLength={500} value={chunkReason}
-            onChange={e=>setChunkReason(e.target.value)} disabled={reindexing}/>
-          <Button loading={reindexing} disabled={!chunkReason.trim()||chunkLoading} onClick={()=>void reindex()}>重建切片</Button>
+            onChange={e=>setChunkReason(e.target.value)} disabled={reindexing||embeddingBusy}/>
+          <Button loading={reindexing} disabled={!chunkReason.trim()||chunkLoading||embeddingBusy} onClick={()=>void reindex()}>重建切片</Button>
         </Space.Compact>}
+        <Card size="small" title="向量索引">
+          {embeddingError&&<Alert type="error" message={embeddingError} showIcon/>}
+          {embeddingInfo?<Space direction="vertical" style={{width:'100%'}}>
+            <Space wrap>
+              <Tag color={embeddingInfo.status==='ready'?'green':'default'}>{embeddingStatusLabels[embeddingInfo.status]}</Tag>
+              <Typography.Text>{embeddingInfo.indexed_chunks}/{embeddingInfo.chunk_count} 已缓存 · {embeddingInfo.searchable_chunks} 可匹配 · {embeddingInfo.dimensions} 维</Typography.Text>
+            </Space>
+            <Typography.Text type="secondary">{embeddingInfo.provider==='mock'?'本地概念模拟（非训练模型）':embeddingInfo.model||'向量服务已禁用'}</Typography.Text>
+            {role==='admin'&&embeddingInfo.status!=='disabled'&&<>
+              <Input value={embeddingReason} maxLength={500} placeholder="填写向量构建原因" disabled={embeddingBusy||reindexing}
+                onChange={e=>setEmbeddingReason(e.target.value)}/>
+              <Space>
+                <Button type="primary" loading={embeddingBusy} disabled={!embeddingReason.trim()||reindexing||chunkLoading}
+                  onClick={()=>requestEmbedding(false)}>构建缺失向量</Button>
+                <Button disabled={embeddingBusy||!embeddingReason.trim()||reindexing||chunkLoading}
+                  onClick={()=>requestEmbedding(true)}>全部重算</Button>
+              </Space>
+            </>}
+          </Space>:!embeddingError&&<Typography.Text type="secondary">正在读取向量状态…</Typography.Text>}
+        </Card>
         <Table<Chunk> rowKey="id" loading={chunkLoading||reindexing} size="small" dataSource={chunks}
           pagination={{pageSize:8,showSizeChanger:false}} columns={[
             {title:'编号',dataIndex:'chunk_index',width:75,render:(n:number)=>n+1},

@@ -65,7 +65,7 @@ def visible_active_documents(tenant_id, category=None, product_type=None):
     return [decode_row(row) for row in rows if is_effective(row, day)]
 
 
-def visible_active_chunks(tenant_id, category=None, product_type=None):
+def visible_active_chunks(tenant_id, category=None, product_type=None, *, conn=None):
     """Join through the owning document, never trust a chunk's own visibility."""
     sql = """SELECT k.id,k.tenant_id,k.document_key,k.category,k.product_type,k.title,
         k.version,k.status,k.effective_from,k.keywords_json,k.source_name,k.content_sha256,
@@ -80,8 +80,10 @@ def visible_active_chunks(tenant_id, category=None, product_type=None):
     if product_type:
         sql += " AND k.product_type IN (?, 'all')"
         args.append(product_type)
-    with connect() as conn:
-        rows = conn.execute(sql + " ORDER BY k.effective_from DESC,k.id,ch.chunk_index",args).fetchall()
+    if conn is None:
+        with connect() as db:
+            return visible_active_chunks(tenant_id,category,product_type,conn=db)
+    rows = conn.execute(sql + " ORDER BY k.effective_from DESC,k.id,ch.chunk_index",args).fetchall()
     day = today_utc()
     return [decode_row(row) for row in rows if is_effective(row,day)]
 

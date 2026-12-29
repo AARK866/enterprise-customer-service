@@ -205,3 +205,11 @@ git push origin main
 - Knowledge Center 展示两路得分与名次、RRF、命中词及 BM25 词频/IDF 贡献。FAQ / 工作流默认走混合检索，引用与文档权限保持不变。
 - 新增独立固定语料检索评估：`python -m app.eval.rag_eval --top-k 3`（backend 目录），对比 Hit@K、Recall@K、Precision@K、MRR@K、无答案拒答准确率。
 - 无新增依赖、数据库迁移或重新 seed；TF-IDF 是稀疏词项向量，不是真实语义 Embedding。详见 `docs/day13.md`。
+
+## Day 14：Embedding 与向量检索
+
+- 新增可配置的 Embedding 适配器：默认本地固定概念向量模拟（无需 Key，非训练模型）；可通过环境变量显式接入 OpenAI-compatible Embeddings HTTP 服务。
+- 新增 knowledge_embeddings 缓存表，按文档切片、正文 SHA-256 和模型配置隔离；管理员主动构建或重算，结果验证后与审计原子提交。重建切片可自动清理失效向量。
+- Knowledge Center 展示向量索引覆盖率、可匹配数、模型及维度，并支持 semantic（向量余弦）和 semantic_hybrid（词项+向量 RRF）。向量不可用时降级为 Day 13 的混合词项检索。FAQ/工作流可用 RAG_DEFAULT_MODE=semantic_hybrid 明确启用。
+- 向量搜索只使用当前租户已发布、已生效且符合过滤范围的有效切片；禁止默认将用户文档发送到外部模型，外部索引构建须管理员明确确认。
+- 新增固定语料模拟向量评估 `python -m app.eval.semantic_eval --top-k 3`。真实模型需要自行配置；无新依赖，自动建表、不重新 seed。详见 `docs/day14.md`。

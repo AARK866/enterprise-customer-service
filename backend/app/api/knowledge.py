@@ -7,7 +7,9 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field, field_validator
 
 from app.core.security import SecurityContext, get_security_context
-from app.rag.hybrid import Mode, retrieve
+from app.rag.semantic_search import SearchMode, search
+from app.rag.embeddings import EmbeddingError
+from app.services import embedding_service as embeddings
 from app.services import knowledge_service as service
 
 router=APIRouter()
@@ -81,6 +83,8 @@ def _run(operation,ctx,*args,**kwargs):
         raise HTTPException(404,str(e)) from e
     except service.KnowledgeConflict as e:
         raise HTTPException(409,str(e)) from e
+    except EmbeddingError as e:
+        raise HTTPException(503,str(e)) from e
 
 
 @router.get("/knowledge")
@@ -94,10 +98,10 @@ def list_knowledge(status: Status | None=None, category: Slug | None=None,
 @router.get("/knowledge/search")
 def search_knowledge(q: str=Query(min_length=1,max_length=2000), category: Slug | None=None,
                      product_type: Slug | None=None, top_n: int=Query(5,ge=1,le=20),
-                     mode: Mode="hybrid",
+                     mode: SearchMode | None=None,
                      ctx: SecurityContext=Depends(get_security_context)):
     _run(service.require_read,ctx)
-    return {"items":retrieve(q,category,product_type,top_n,tenant_id=ctx.tenant_id,mode=mode)}
+    return search(q,category,product_type,top_n,tenant_id=ctx.tenant_id,mode=mode)
 
 
 @router.post("/knowledge",status_code=201)
@@ -130,3 +134,19 @@ def knowledge_chunks(knowledge_id: str,ctx: SecurityContext=Depends(get_security
 def reindex_knowledge(knowledge_id: str,body: ReindexRequest,
                       ctx: SecurityContext=Depends(get_security_context)):
     return _run(service.reindex_document,ctx,knowledge_id,body.reason)
+
+class EmbeddingBuild(ReindexRequest):
+    force: bool = False
+    confirm_external: bool = False
+
+
+@router.get("/knowledge/{knowledge_id}/embeddings")
+def embedding_status(knowledge_id: str,ctx: SecurityContext=Depends(get_security_context)):
+    return _run(embeddings.index_status,ctx,knowledge_id)
+
+
+@router.post("/knowledge/{knowledge_id}/embeddings")
+def build_embeddings(knowledge_id: str,body: EmbeddingBuild,
+                     ctx: SecurityContext=Depends(get_security_context)):
+    return _run(embeddings.build_index,ctx,knowledge_id,body.reason,
+                force=body.force,confirm_external=body.confirm_external)

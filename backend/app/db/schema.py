@@ -18,6 +18,15 @@ CREATE TABLE IF NOT EXISTS knowledge_chunks(
  algorithm_version TEXT NOT NULL,
  UNIQUE(knowledge_id,chunk_index)
 );
+CREATE TABLE IF NOT EXISTS knowledge_embeddings(
+ chunk_id TEXT NOT NULL REFERENCES knowledge_chunks(id) ON DELETE CASCADE,
+ profile_key TEXT NOT NULL,
+ chunk_sha256 TEXT NOT NULL,
+ dimensions INTEGER NOT NULL CHECK(dimensions>0),
+ vector_json TEXT NOT NULL,
+ updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+ PRIMARY KEY(chunk_id,profile_key)
+);
 CREATE TABLE IF NOT EXISTS refund_requests(id TEXT PRIMARY KEY,tenant_id TEXT,user_id TEXT,order_id TEXT,idempotency_key TEXT UNIQUE,amount REAL,status TEXT,external_refund_id TEXT,reason TEXT,created_at TEXT DEFAULT CURRENT_TIMESTAMP);
 CREATE TABLE IF NOT EXISTS tickets(id TEXT PRIMARY KEY,tenant_id TEXT,user_id TEXT,order_id TEXT,category TEXT,priority TEXT,status TEXT,description TEXT,assigned_group TEXT,sla_due_at TEXT,source TEXT,created_at TEXT DEFAULT CURRENT_TIMESTAMP);
 CREATE TABLE IF NOT EXISTS sla_alerts(
