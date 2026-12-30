@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { Alert, Button, Card, Col, Input, Row, Select, Space, Tag, Timeline, Typography, message as toast } from 'antd';
 import { api, headers } from '../api/client';
 import LogisticsResult from '../components/LogisticsResult';
+import GroundedAnswer from '../components/GroundedAnswer';
 import RefundAssessment, { type Assessment } from '../components/RefundAssessment';
 import ComplaintAssessment, { type Complaint } from '../components/ComplaintAssessment';
 
@@ -153,6 +154,7 @@ export default function AgentLab() {
           <ComplaintAssessment assessment={complaintPreview} preview/>
         </Card>}
         {result && <Card title="结果" style={{ marginTop: 16 }}>
+          {result.mode === 'direct_rag' && <GroundedAnswer result={result} user={user}/>}
           {result.intent === 'logistics_query' && result.assessment && <LogisticsResult result={result}/>}
           {taskResult?.complaint_assessment && <ComplaintAssessment assessment={taskResult.complaint_assessment} action={taskResult.complaint_action} ticket={taskResult.ticket} answer={taskResult.answer}/>}
           {taskResult?.assessment && <RefundAssessment assessment={taskResult.assessment} outcome={taskResult.outcome} answer={taskResult.answer}/>}
@@ -163,7 +165,9 @@ export default function AgentLab() {
             <Tag>{result.task?.status || result.status}</Tag>
             <Button onClick={() => refreshTask(result.task_id)}>刷新任务结果</Button>
           </Space>}
-          <pre style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{JSON.stringify(result,null,2)}</pre>
+          {result.mode==='direct_rag'?<details style={{marginTop:12}}><summary>查看原始响应 JSON</summary>
+            <pre style={{whiteSpace:'pre-wrap',overflowWrap:'anywhere'}}>{JSON.stringify(result,null,2)}</pre></details>:
+            <pre style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{JSON.stringify(result,null,2)}</pre>}
         </Card>}
       </Col>
       <Col xs={24} lg={14}><Card title="Workflow Timeline">

@@ -221,3 +221,11 @@ git push origin main
 - 上下文组装保留文档版本、Chunk ID 及原文偏移；移除相邻片段重复区间，最多 4 个来源、默认 1200 正文字符，超预算跳过整段，不硬截断。
 - 前端检索预览增二次排序开关、候选统计、证据分、排名变化及上下文预览；FAQ/Agent 默认启用增强检索，可通过 RAG_RERANK_ENABLED=false 恢复旧排序。
 - 离线对比脚本 `python -m app.eval.evidence_eval --top-k 3`；无新依赖，启动自动建索引，无须重新 seed。详见 `docs/day15.md`。
+
+## Day 16：RAG 回答生成与引用可靠性
+
+- FAQ 使用多条 Day 15 上下文证据，按查询词覆盖率或完整 Chunk 语义分进行二次证据检查，并对明显可疑指令进行启发式屏蔽。缺少依据、上下文超预算或引用失效时明确拒答。
+- 默认以本地可核验原文片段组装回答；可显式配置 RAG_ANSWER_MODEL_ENABLED=true 且 MOCK_MODE=false，使用现有 LLM 选择证据编号。模型自由文字、非法编号、重复编号或无效 JSON 不会进入回答，失败降级为本地证据组装。
+- 回答保留 answer/citations 兼容字段，增加 answer_status、answer_parts、answer_generation。原文片段在选择前后核验本租户、发布/生效状态、版本、字符范围和哈希。
+- 新增只读引用回查接口 GET /api/v1/knowledge/{knowledge_id}/citation，Agent Lab 展示分段回答、引用和实时原文核验。
+- 新增独立临时 SQLite 问答评估 `python -m app.eval.answer_eval`；无新依赖或数据库迁移。详见 `docs/day16.md`。

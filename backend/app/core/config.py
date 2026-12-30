@@ -23,6 +23,9 @@ class Settings(BaseSettings):
     rag_rerank_enabled: bool = True
     rag_min_evidence_strength: float = Field(default=0.20, ge=0, le=1)
     rag_context_chars: int = Field(default=1200, ge=100, le=10000)
+    rag_answer_model_enabled: bool = False
+    rag_answer_min_strength: float = Field(default=0.25, gt=0, le=1)
+    rag_answer_max_parts: int = Field(default=3, ge=1, le=4)
     model_config = SettingsConfigDict(env_file=('../.env','.env'), env_file_encoding='utf-8', extra='ignore')
     @property
     def cors_origin_list(self): return [x.strip() for x in self.cors_origins.split(',') if x.strip()]

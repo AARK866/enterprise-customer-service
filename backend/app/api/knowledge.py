@@ -10,6 +10,7 @@ from app.core.security import SecurityContext, get_security_context
 from app.rag.semantic_search import SearchMode, search
 from app.rag.embeddings import EmbeddingError
 from app.services import embedding_service as embeddings
+from app.services.citation_service import citation_source
 from app.services import knowledge_service as service
 
 router=APIRouter()
@@ -150,3 +151,9 @@ def build_embeddings(knowledge_id: str,body: EmbeddingBuild,
                      ctx: SecurityContext=Depends(get_security_context)):
     return _run(embeddings.build_index,ctx,knowledge_id,body.reason,
                 force=body.force,confirm_external=body.confirm_external)
+
+@router.get("/knowledge/{knowledge_id}/citation")
+def read_citation(knowledge_id: str, chunk_id: str=Query(min_length=1,max_length=200),
+                  start_offset: int=Query(ge=0), end_offset: int=Query(ge=1),
+                  ctx: SecurityContext=Depends(get_security_context)):
+    return _run(citation_source,ctx,knowledge_id,chunk_id,start_offset,end_offset)
