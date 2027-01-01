@@ -30,7 +30,7 @@ CASES=(
 )
 
 
-def evaluate():
+def evaluate(*, cases=CASES, passages=PASSAGES, top_n=4, details=False):
     """Never touch the user's real DB or call a configured external model."""
     overrides={"mock_mode":True,"rag_answer_model_enabled":False,"rag_default_mode":"hybrid",
                "rag_rerank_enabled":True,"rag_min_evidence_strength":.20,"rag_answer_min_strength":.25,
@@ -43,14 +43,14 @@ def evaluate():
                 setattr(settings,key,val)
             settings.database_path=temp+"/eval.db"
             init_schema()
-            for tenant,key,text in PASSAGES:
+            for tenant,key,text in passages:
                 ctx=SecurityContext("eval-admin",tenant,"admin")
                 draft=create_draft(ctx,SimpleNamespace(document_key=key,category="invoice",product_type="all",
                     title=key,version="v1",effective_from=date(2025,1,1),content=text,keywords=[],source_name=None))
                 change_status(ctx,draft["id"],"draft","active","offline fixture")
-            for tenant,question,expected in CASES:
+            for tenant,question,expected in cases:
                 ctx=SecurityContext("eval-customer",tenant,"customer")
-                retrieved=search(question,top_n=4,tenant_id=tenant,rerank=True)
+                retrieved=search(question,top_n=top_n,tenant_id=tenant,rerank=True)
                 result=answer_faq(ctx,question,retrieved)
                 actual=tuple(c["document_key"] for c in result["citations"])
                 verified=0
@@ -64,6 +64,9 @@ def evaluate():
                     "expected_sources_present":set(expected)<=set(actual) if expected else not actual,
                     "citations":len(actual),"verified_citations":verified,
                     "reason":result["answer_generation"]["reason"]})
+                if details:
+                    results[-1].update(ranked=[x["document_key"] for x in retrieved["items"]],
+                                       answer=result["answer"])
         finally:
             for key,val in prior.items():
                 setattr(settings,key,val)
